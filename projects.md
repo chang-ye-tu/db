@@ -21,12 +21,12 @@
 | 資料處理與圖表 | matplotlib（圖表以 `gr.Plot` 嵌入介面）| 統計系本行，`gr.Dataframe` 直接顯示查詢結果 |
 | 資料合成 | numpy（**固定 random seed**，重跑可重現） | 沒有真使用者，就自己造出擬真流量 |
 
-> Colab 上安裝：`!pip -q install gradio`（每次開新 runtime 跑一次，約 30 秒）。
+> Colab 上安裝（每次開新 runtime 跑一次）：`!pip -q install gradio`（約 30 秒）；用程式畫 schema 圖需要 Graphviz：`!apt-get -qq install -y graphviz`（已經裝好的話會直接略過）。
 > 教師的兩個**示範專題（圖書館借閱管理、個人記帳分析——皆不在指派清單內）**有完整程式：請模仿它的**結構與完成度**，而不是抄它的程式。
 
 ## 2. 共同要求
 
-1. **Schema**：≥ 4 個資料表、3NF、主鍵／外鍵齊全、另外用上 ≥ 3 種約束（`NOT NULL` / `UNIQUE` / `CHECK` / `DEFAULT`）；`PRAGMA foreign_keys = ON`；附一張 schema 圖（手繪拍照、dbdiagram.io 匯出皆可）。
+1. **Schema**：≥ 4 個資料表、3NF、主鍵／外鍵齊全、另外用上 ≥ 3 種約束（`NOT NULL` / `UNIQUE` / `CHECK` / `DEFAULT`）；`PRAGMA foreign_keys = ON`；附一張 schema 圖——**首選在 notebook 裡用程式直接從資料庫畫**（Graphviz，做法見示範專題 §2 的 `draw_schema()`），圖會和 DDL 永遠一致；手繪拍照、dbdiagram.io 匯出也可以。
 2. **合成資料**：程式生成 ≥ **10,000 列**交易級資料（訂單、借閱、報名⋯⋯），固定 seed；分佈要「像真的」（長尾熱門度、日夜／季節效應⋯⋯統計系請展現品味）。
 3. **CRUD**：主要實體的新增／查詢／修改／刪除齊全。有歷史意義的資料（訂單、報名、異動紀錄）可以用狀態標記取消或停用來代替刪除，但至少要有一個真正的 `DELETE`，並示範外鍵如何擋下或連鎖處理相關資料；查詢一律用 `?` 佔位符傳值（這是 sqlite3 傳參數的正常寫法，也讓含引號、日期的值不出錯）；表單驗證與友善錯誤訊息（約束違反時使用者看得懂）。
 4. **交易與競態**：至少一個「必須原子完成」的業務操作（扣名額、借出、成交、轉帳⋯⋯）以交易包好並示範 rollback；並示範一個**併發競態**（如兩人同搶最後一個名額：先用兩條 connection 重現超賣，再展示你的防護——條件式 UPDATE 或 `BEGIN IMMEDIATE`）。
