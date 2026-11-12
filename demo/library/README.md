@@ -26,7 +26,7 @@
 
 Colab 開啟 → `執行階段 → 全部執行`（約 1–2 分鐘；第一個程式格安裝 Gradio、中文字型與 Graphviz；資料固定 seed，人人相同）。
 資料生成與借還／逾期判斷共用 `DEMO_TODAY = "2026-11-15"`；介面的業務日期可改，但須輸入 `YYYY-MM-DD`，因此不受真正執行日影響。
-§8 的 `app.launch()` 會內嵌可操作介面；報告情境可改 `share=True` 取得臨時公開網址。
+§8 的 `app.launch()` 會內嵌可操作介面；在 Colab 上 Gradio 也會自動開一個臨時公開網址（`gradio.live`），報告時可直接讓聽眾用手機操作。
 全本只用 sqlite3、numpy（合成資料）、matplotlib（兩張圖）、Graphviz（schema 圖）與 Gradio；查詢與彙整都在 SQL 裡完成，沒有用 pandas。
 
 對應題型：「借還・流轉・狀態」類系統的完成度標竿。

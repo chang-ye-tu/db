@@ -26,7 +26,7 @@
 
 Colab 開啟 → `執行階段 → 全部執行`（約 1–2 分鐘；seed=7 可重現）。
 資料與預算共用 `DEMO_TODAY = "2026-11-15"`，且預算涵蓋 `2026-11`；介面日期須輸入 `YYYY-MM-DD`，記一筆後會立即刷新本月預算表。
-§8 的 `app.launch()` 內嵌可操作介面；報告情境可改 `share=True`。
+§8 的 `app.launch()` 內嵌可操作介面；在 Colab 上 Gradio 也會自動開一個臨時公開網址（`gradio.live`），報告時可直接讓聽眾用手機操作。
 全本只用 sqlite3、numpy（合成資料）、matplotlib（兩張圖）、Graphviz（schema 圖）與 Gradio；查詢與彙整都在 SQL 裡完成，沒有用 pandas。
 
 對應題型：「交易流水＋快照＋分析」類系統；與 library 示範互補（超賣 vs lost update 兩種競態、條件式 UPDATE vs `BEGIN IMMEDIATE` 兩種防護）。
