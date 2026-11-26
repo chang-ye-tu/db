@@ -1,48 +1,150 @@
-"""運算式求值：把 binder 解析過的運算式編譯成 Python 函數 row → 值。
+"""Expressions: a bound expression is compiled into a Python function from a row to a value.
 
-第 2 章的定義 2.4.2 說明 SQL 的三值邏輯：比較的一邊是 NULL，結果是 UNKNOWN（這裡用 None 表示）；
-WHERE 只留下結果為 TRUE 的列。真假值用 1 與 0 表示。
+Values are SQLite's: NULL is None, an INTEGER an int in [-2**63, 2**63), a REAL a float that is not NaN, a
+TEXT a str. Truth values are 1 (TRUE), 0 (FALSE) and None (UNKNOWN), as in Chapter 2's three-valued logic:
+a comparison with NULL on either side is UNKNOWN, and WHERE keeps only the rows whose condition is TRUE.
 
-值的規則仿照 SQLite（運算、函數、字串轉數值），對照的是建置用的 SQLite 3.45.1；所以比較的兩邊型別相同時，
-引擎的結果可以和它逐列比較（差分測試）。與 SQLite 不同的有三處：
-  * 比較依第 2 章的定義 2.2.5 的 (1)–(3)，但不做 (4) 的親和轉換。一邊是欄、另一邊是別種型別的值時，
-    SQLite 先轉換再比（TEXT 欄的 '1' 與常數 1 相等），引擎不轉換，依 (2) 數小於字串（'1' > 1 為真）。
-  * 實數轉成文字（CAST、||）用 Python 的 repr，例如 '1e+20'；SQLite（3.45.1 與 3.37.2）印 15 位有效數字，例如 '1.0e+20'。
-  * 整數的運算不會溢位（Python 的整數）；SQLite 溢位時改用實數。
-SQLite 的版本之間也不同：ROUND 照 3.45.1 的做法，依實數的二進位值捨入；3.37.2（Ubuntu 22.04 的版本）這類舊版
-依十進位的近似值捨入，例如 ROUND(1.005, 2) 在 3.37.2 是 1.01，在 3.45.1 與引擎是 1.0。
+The rules for values follow SQLite 3.45.1, the version of the build and of Colab, so that the engine's
+results can be compared with SQLite's, value and type (differential testing, Chapter 6):
+  * Arithmetic on two INTEGERs gives an INTEGER; when the exact result lies outside 64 bits, the operation is
+    done on REALs instead (9223372036854775807 + 1 is 9.223372036854776e+18). Division and remainder by zero
+    give NULL, and so does a result that is not a number (1e308 * 10 - 1e308 * 10). % works on its operands
+    as integers, and its result is a REAL when either operand is not an INTEGER.
+  * TEXT in arithmetic counts as the longest prefix that reads as a number: '12abc' + 1 is 13, 'abc' + 1 is
+    1, '1.5x' + 1 is 2.5; an integer prefix outside 64 bits reads as a REAL. A TEXT taken as an integer (CAST
+    to INTEGER, the operands of %, the positions of SUBSTR) counts as its longest integer prefix: '1e3' is 1.
+  * A REAL becomes TEXT (CAST, ||, LENGTH, LIKE) with 15 significant digits, ties away from zero, and at
+    least one digit after the point: '1.0e+20', and '0.3' for 0.1 + 0.2.
+  * ABS of the smallest INTEGER, and a SUM of INTEGERs whose total lies outside 64 bits, raise DataError
+    ("integer overflow").
+  * COALESCE, IFNULL, CASE and IN evaluate their operands in order and stop when the result is known.
+
+Where the engine differs from SQLite 3.45.1:
+  * Comparisons follow rules (1)-(3) of Chapter 2's "How SQLite compares values", but not rule (4): the
+    engine never converts by affinity. SQLite converts the other side when one side is a column (or a CAST)
+    of another type; so for a TEXT column k holding '1', k = 1 is true in SQLite and false in the engine,
+    where every number is less than every TEXT. Two constants compare alike in both.
+  * SUM raises "integer overflow" only when the total of its INTEGERs lies outside 64 bits; SQLite raises
+    also when a partial sum does, in the order it reads the rows. So the engine's SUM does not depend on
+    the order of the rows, which merging partial states needs (Aggregate.merge).
+  * SUM and AVG keep the INTEGERs' sum exactly and add the REALs in the order the rows arrive; with a REAL
+    among the values, the result is the REAL nearest to the sum of the two parts, and an INTEGER sum outside
+    64 bits raises nothing. SQLite 3.45.1 corrects the rounding errors as it adds (Kahan-Babuska-Neumaier
+    summation), so the last digits may differ: ten times 0.1 sums to 0.9999999999999999 in the engine and to
+    1.0 in SQLite 3.45.1.
+  * REAL literals, and TEXT read as a REAL, are correctly rounded (Python's float). SQLite's reading is not
+    always: 8.3e+26 becomes 8.300000000000001e+26. Its 15 digits of a REAL's text are computed approximately
+    too, and for a few values in 100,000 the 15th digit differs.
+  * SQLite skips the other operand of AND when one side is the integer literal 0, so an operand that would
+    raise DataError does not raise there; the engine evaluates both sides.
+  * The engine's functions treat the character U+0000 as any other; SQLite's LENGTH, LIKE and SUBSTR stop
+    at it.
+SQLite's versions differ too: ROUND follows 3.45.1, which rounds the binary value; older versions such as
+3.37.2 (Ubuntu 22.04) round a decimal approximation, so ROUND(1.005, 2) is 1.01 there and 1.0 in 3.45.1 and in
+the engine. 3.37.2 also sums REAL values without correction, as the engine does, but sums the INTEGERs as
+REALs too when a REAL is among them or for AVG, raises "integer overflow" when the INTEGERs before a REAL
+overflow, and writes the 15th digit of a REAL less accurately.
 """
 
+import math
 import re
 import string
 from decimal import ROUND_HALF_UP, Context, Decimal
+from fractions import Fraction
 from functools import lru_cache, total_ordering
 
-from ..errors import BindError, NotSupported
+from ..errors import BindError, DataError, NotSupported
 from .ast import BinOp, Case, ColRef, Func, Lit, Param, Unary, is_aggregate, sql
 
+INT_MIN, INT_MAX = -2**63, 2**63 - 1
 
-# ---------------------------------------------------------------- 值的規則
+_SPACE = "[ \t\n\v\f\r]*"                             # the spaces SQLite skips: ASCII only
+_NUMBER_PREFIX = re.compile(_SPACE + r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
+_INTEGER_PREFIX = re.compile(_SPACE + r"[+-]?[0-9]+")
+_INTEGER_TEXT = re.compile(_SPACE + r"[+-]?[0-9]+" + _SPACE)
+
+
+# ---------------------------------------------------------------- values
+def _num(v):
+    """A value as a number: a number as it is, a TEXT by its longest numeric prefix (0 if none). The prefix is
+    an INTEGER when it has no point and no exponent and fits in 64 bits, a REAL otherwise."""
+    if not isinstance(v, str):
+        return v
+    m = _NUMBER_PREFIX.match(v)
+    if not m:
+        return 0
+    text = m.group(0)
+    if any(c in text for c in ".eE"):
+        return float(text)
+    n = int(text)
+    return n if INT_MIN <= n <= INT_MAX else float(text)
+
+
+def _int64(v):
+    """A value as an INTEGER, as SQLite converts it: a REAL is truncated toward zero, a TEXT is read by its
+    longest integer prefix ('12.9' is 12, '1e3' is 1), and both are clamped to 64 bits."""
+    if v is None:
+        return None
+    if isinstance(v, float):
+        if v >= 2.0**63:
+            return INT_MAX
+        if v < -(2.0**63):
+            return INT_MIN
+        return int(v)
+    if isinstance(v, str):
+        m = _INTEGER_PREFIX.match(v)
+        v = int(m.group(0)) if m else 0
+    return min(max(v, INT_MIN), INT_MAX)
+
+
+def _int32(v) -> int:
+    """A value as SQLite's C int (sqlite3_value_int): the INTEGER of _int64, kept to its low 32 bits."""
+    return (_int64(v) + 2**31) % 2**32 - 2**31
+
+
+_DIGITS = Context(prec=1200)                          # enough for the exact decimal value of any float
+
+
+def real_text(r: float) -> str:
+    """A REAL as text, as SQLite writes it ("%!.15g"): 15 significant digits, ties away from zero; the exponent
+    form below 1e-4 and from 1e15; at least one digit after the point."""
+    if math.isinf(r):
+        return "Inf" if r > 0 else "-Inf"
+    if r == 0:
+        return "0.0"
+    sign = "-" if r < 0 else ""
+    d = abs(Decimal(r))                               # the exact value of the float
+    exp = d.adjusted()                                # d = m.mmm... times 10**exp
+    m = int(d.scaleb(14 - exp, _DIGITS).quantize(Decimal(1), ROUND_HALF_UP, _DIGITS))
+    if m == 10**15:                                   # 9.999...95 rounded up to 10.0
+        m, exp = 10**14, exp + 1
+    digits = str(m).rstrip("0")
+    if -4 <= exp < 15:
+        if exp >= 0:
+            whole, frac = digits[:exp + 1].ljust(exp + 1, "0"), digits[exp + 1:]
+        else:
+            whole, frac = "0", "0" * (-exp - 1) + digits
+        return f"{sign}{whole}.{frac or '0'}"
+    return f"{sign}{digits[0]}.{digits[1:] or '0'}e{'-' if exp < 0 else '+'}{abs(exp):02d}"
+
+
+def to_text(v):
+    """A value as TEXT; NULL stays NULL."""
+    if v is None or isinstance(v, str):
+        return v
+    return real_text(v) if isinstance(v, float) else str(v)
+
+
 def truth(v):
-    """值 → 1（TRUE）、0（FALSE）或 None（UNKNOWN）。數值非 0 為真；字串先轉成數值。"""
+    """A value as a truth value: 1 (TRUE), 0 (FALSE) or None (UNKNOWN). A number is TRUE when it is not 0; a
+    TEXT counts as its numeric prefix."""
     if v is None:
         return None
     return 1 if _num(v) != 0 else 0
 
 
-def _num(v):
-    """字串轉數值：取最長的數值前綴，沒有就是 0（SQLite 的規則）。"""
-    if not isinstance(v, str):
-        return v
-    m = re.match(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?", v)
-    if not m:
-        return 0
-    text = m.group(0)
-    return float(text) if any(c in text for c in ".eE") else int(text)
-
-
 def sort_key(v):
-    """跨型別的排序：NULL < 數值 < 字串（SQLite 的規則）。"""
+    """The order of values across types: NULL < numbers < TEXT (SQLite's)."""
     if v is None:
         return (0, 0)
     return (2, v) if isinstance(v, str) else (1, v)
@@ -50,7 +152,8 @@ def sort_key(v):
 
 @total_ordering
 class Desc:
-    """把排序反過來（ORDER BY ... DESC）：字串不能取負號，所以包一層、比較時交換左右。"""
+    """A sort key in reverse (ORDER BY ... DESC): a string cannot be negated, so it is wrapped and the sides of
+    each comparison are swapped."""
     __slots__ = ("k",)
 
     def __init__(self, k):
@@ -64,21 +167,16 @@ class Desc:
 
 
 def compare(a, b):
-    """-1、0、1；任一邊是 NULL 時傳回 None。"""
+    """-1, 0 or 1 as a is less than, equal to, or greater than b; None when either is NULL."""
     if a is None or b is None:
         return None
     ka, kb = sort_key(a), sort_key(b)
     return (ka > kb) - (ka < kb)
 
 
-def to_text(v):
-    if v is None or isinstance(v, str):
-        return v
-    return repr(v) if isinstance(v, float) else str(v)
-
-
 def like(value, pattern):
-    """LIKE：% 配任意長度、_ 配一個字元；只有 ASCII 的英文字母不分大小寫（SQLite 的預設），é 與 É 不同。"""
+    """value LIKE pattern: % matches any string, _ any one character. Only the ASCII letters have case, so
+    'a' LIKE 'A' is TRUE but 'é' LIKE 'É' is not (SQLite's default)."""
     if value is None or pattern is None:
         return None
     return 1 if _like_rx(to_text(pattern)).fullmatch(to_text(value)) else 0
@@ -87,30 +185,44 @@ def like(value, pattern):
 @lru_cache(maxsize=256)
 def _like_rx(pattern: str):
     rx = "".join(".*" if c == "%" else "." if c == "_" else re.escape(c) for c in pattern)
-    return re.compile(rx, re.IGNORECASE | re.ASCII | re.DOTALL)     # ASCII：不分大小寫只用在 a–z、A–Z
+    return re.compile(rx, re.IGNORECASE | re.ASCII | re.DOTALL)     # ASCII: only a-z and A-Z have case
 
 
 def _arith(op, a, b):
+    """a op b for op in + - * / %, as SQLite computes it."""
     if a is None or b is None:
         return None
-    a, b = _num(a), _num(b)
-    if op == "+":
-        return a + b
-    if op == "-":
-        return a - b
-    if op == "*":
-        return a * b
-    if op == "%" and not (isinstance(a, int) and isinstance(b, int)):
-        r = _arith("%", int(a), int(b))              # SQLite：% 先把兩邊向 0 取整；有實數時結果是實數
-        return None if r is None else float(r)
-    if b == 0:
-        return None                                  # SQLite：除以 0 得到 NULL（PostgreSQL 會報錯）
-    if isinstance(a, int) and isinstance(b, int):    # 整數除法向 0 取整，餘數與被除數同號
-        q, r = abs(a) // abs(b), abs(a) % abs(b)
-        if op == "/":
-            return q if (a >= 0) == (b >= 0) else -q
-        return r if a >= 0 else -r
-    return a / b
+    x, y = _num(a), _num(b)
+    if isinstance(x, int) and isinstance(y, int):
+        if op in ("/", "%") and y == 0:
+            return None
+        if op == "+":
+            r = x + y
+        elif op == "-":
+            r = x - y
+        elif op == "*":
+            r = x * y
+        else:                                        # / and % truncate toward zero, as C does
+            q, m = abs(x) // abs(y), abs(x) % abs(y)
+            r = (q if (x >= 0) == (y >= 0) else -q) if op == "/" else (m if x >= 0 else -m)
+        if INT_MIN <= r <= INT_MAX:
+            return r
+    if op == "%":                                    # the operands as integers, the result a REAL
+        x, y = _int64(a), _int64(b)
+        if y == 0:
+            return None
+        m = abs(x) % abs(y)
+        return float(m if x >= 0 else -m)
+    x, y = float(x), float(y)
+    if op == "/" and y == 0:
+        return None
+    r = x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else x / y
+    return None if math.isnan(r) else r
+
+
+def _negate(v):
+    """-v, which SQLite computes as 0 - v."""
+    return _arith("-", 0, v)
 
 
 def _and(a, b):
@@ -132,40 +244,71 @@ def _not(a):
     return None if a is None else 1 - a
 
 
-def _in(v, values):
-    if v is None:
+def _in(v, items):
+    """v IN (items), where items yields the values of the list one at a time; the rest is not evaluated once
+    one equals v. An empty list gives FALSE, even for a NULL v."""
+    unknown = False
+    for x in items:
+        if v is None:
+            return None
+        k = compare(v, x)
+        if k == 0:
+            return 1
+        unknown = unknown or k is None
+    return None if unknown else 0
+
+
+# ---------------------------------------------------------------- scalar functions
+def _abs(x):
+    """ABS: an INTEGER stays an INTEGER, anything else becomes a REAL ('-5' gives 5.0)."""
+    if x is None:
         return None
-    found = [compare(v, x) for x in values]
-    if 0 in found:
-        return 1
-    return None if None in found else 0
+    if isinstance(x, int):
+        if x == INT_MIN:
+            raise DataError("integer overflow")
+        return abs(x)
+    return abs(float(_num(x)))
 
 
-# ---------------------------------------------------------------- 純量函數
 def _round(x, digits=0):
-    """ROUND，照 SQLite 3.45.1 的做法（3.37.2 這類舊版不同，見本檔開頭）：digits 限在 0 到 30；
-    digits 是 0 時加減 0.5 再向 0 取整，否則把 x 的二進位值（不是 repr 印出的十進位近似）四捨五入到 digits 位，.5 遠離 0。"""
+    """ROUND, as SQLite 3.45.1 does it (older versions such as 3.37.2 differ; see the top of this file): digits
+    is kept in 0..30. With 0 digits, x + 0.5 (x - 0.5 below 0) is truncated toward zero; otherwise the binary
+    value of x, not the decimal that repr prints, is rounded to digits places, ties away from zero."""
     if x is None or digits is None:
         return None
-    x, n = float(_num(x)), min(max(int(_num(digits)), 0), 30)
-    if abs(x) >= 2.0 ** 52:                          # 這樣大的實數都是整數，沒有小數可捨入
+    x, n = float(_num(x)), min(max(_int32(digits), 0), 30)
+    if abs(x) > 2.0**52:                             # REALs this large are integers: nothing to round
         return x
     if n == 0:
         return float(int(x + 0.5 if x >= 0 else x - 0.5))
     q = Decimal(1).scaleb(-n)
-    return float(Decimal(x).quantize(q, ROUND_HALF_UP, Context(prec=60)))    # Decimal(x) 是 x 的精確值
+    return float(Decimal(x).quantize(q, ROUND_HALF_UP, Context(prec=60)))    # Decimal(x) is the exact value
 
 
-def _substr(s, start, length=None):
-    if s is None or start is None:
+def _substr(s, start, *length):
+    """SUBSTR(s, start[, length]): characters numbered from 1; a start of 0 or below counts from the end,
+    -1 being the last character; a negative length takes the characters before start. start and length are
+    SQLite's C ints (_int32)."""
+    if s is None or start is None or (length and length[0] is None):
         return None
-    s, n = to_text(s), len(to_text(s))
-    begin = start - 1 if start > 0 else n + start if start < 0 else -1
-    end = n if length is None else begin + length
-    if length is not None and length < 0:
-        begin, end = begin + length, begin
-    begin = max(begin, 0)
-    return s[begin:max(end, begin)]
+    s = to_text(s)
+    p1, p2 = _int32(start), _int32(length[0]) if length else 1_000_000_000    # SQLite's longest TEXT
+    neg = p2 < 0
+    if neg:
+        p2 = -p2
+    if p1 < 0:
+        p1 += len(s)
+        if p1 < 0:
+            p2, p1 = max(p2 + p1, 0), 0
+    elif p1 > 0:
+        p1 -= 1
+    elif p2 > 0:
+        p2 -= 1
+    if neg:
+        p1 -= p2
+        if p1 < 0:
+            p2, p1 = p2 + p1, 0
+    return s[p1:p1 + p2]
 
 
 def _cast(v, target):
@@ -173,10 +316,9 @@ def _cast(v, target):
         return None
     if target == "TEXT":
         return to_text(v)
-    v = _num(v)
     if target == "INTEGER":
-        return int(v)                                # 向 0 取整
-    return float(v)
+        return _int64(v)
+    return float(_num(v))
 
 
 def _nullif(a, b):
@@ -184,27 +326,41 @@ def _nullif(a, b):
 
 
 def _scalar_min(*args):
-    return None if None in args else min(args, key=sort_key)
+    """MIN(a, b, ...): NULL if any argument is; among equal values (2 and 2.0, 0.0 and -0.0) the last."""
+    if None in args:
+        return None
+    best = args[0]
+    for x in args[1:]:
+        if compare(best, x) >= 0:
+            best = x
+    return best
 
 
 def _scalar_max(*args):
-    return None if None in args else max(args, key=sort_key)
+    """MAX(a, b, ...): NULL if any argument is; among equal values the first."""
+    if None in args:
+        return None
+    best = args[0]
+    for x in args[1:]:
+        if compare(best, x) < 0:
+            best = x
+    return best
 
 
-ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)   # SQLite 的 UPPER、LOWER
-ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)   # 只轉換 ASCII 的英文字母
+ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)   # SQLite's UPPER and LOWER
+ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)   # change ASCII letters only
 
-FUNCTIONS = {   # 名稱: (函數, 最少參數, 最多參數)；遇到 NULL 的規則各自處理
-    "ABS": (lambda x: None if x is None else abs(_num(x)), 1, 1),
+FUNCTIONS = {   # name: (function, fewest arguments, most arguments); each handles NULL itself
+    "ABS": (_abs, 1, 1),
     "LENGTH": (lambda x: None if x is None else len(to_text(x)), 1, 1),
     "LOWER": (lambda x: None if x is None else to_text(x).translate(ASCII_LOWER), 1, 1),
     "UPPER": (lambda x: None if x is None else to_text(x).translate(ASCII_UPPER), 1, 1),
     "SUBSTR": (_substr, 2, 3),
-    "COALESCE": (lambda *xs: next((x for x in xs if x is not None), None), 2, 99),
-    "IFNULL": (lambda a, b: b if a is None else a, 2, 2),
+    "COALESCE": (None, 2, 99),                       # compiled apart: the first argument that is not NULL
+    "IFNULL": (None, 2, 2),
     "NULLIF": (_nullif, 2, 2),
     "ROUND": (_round, 1, 2),
-    "MIN": (_scalar_min, 2, 99),                      # 兩個以上的參數：純量函數；一個參數：彙總
+    "MIN": (_scalar_min, 2, 99),                     # two or more arguments: a scalar function; one: an aggregate
     "MAX": (_scalar_max, 2, 99),
 }
 
@@ -212,36 +368,37 @@ FUNCTIONS = {   # 名稱: (函數, 最少參數, 最多參數)；遇到 NULL 的
 def check_function(e: Func) -> None:
     if is_aggregate(e):
         if len(e.args) != 1:
-            raise BindError(f"{e.name} 要剛好一個參數")
+            raise BindError(f"{e.name} takes exactly one argument")
         return
     if e.name == "CAST":
         return
     if e.name not in FUNCTIONS:
-        raise NotSupported(f"不支援函數 {e.name}")
+        raise NotSupported(f"the function {e.name} is not supported")
     _, lo, hi = FUNCTIONS[e.name]
     if not lo <= len(e.args) <= hi:
-        raise BindError(f"{e.name} 的參數個數不對")
+        raise BindError(f"wrong number of arguments to {e.name}")
 
 
-# ---------------------------------------------------------------- 編譯
+# ---------------------------------------------------------------- compiling
 def compile_expr(e, resolve, params=()):
-    """運算式 → 函數 row → 值。
+    """An expression -> a function from a row to a value.
 
-    resolve(node) 傳回 node 在輸入列的第幾欄，不在輸入列時傳回 None：
-    彙總之前只有 ColRef 在輸入列裡；彙總之後，分組的運算式與彙總函數也各佔一欄。"""
+    resolve(node) gives the position of node in the input row, or None if it is not there: before
+    aggregation only ColRefs are in the row; after it, each grouping expression and each aggregate call also
+    has a position."""
     pos = resolve(e)
     if pos is not None:
         return lambda row: row[pos]
     if isinstance(e, ColRef):
-        raise BindError(f"欄 {e.label} 不在這一步的輸入裡")
+        raise BindError(f"the column {e.label} is not in this step's input")
     if is_aggregate(e):
-        raise BindError(f"彙總函數 {sql(e)} 不能用在這裡（例如 WHERE；請改用 HAVING）")
+        raise BindError(f"the aggregate {sql(e)} cannot be used here (in WHERE, for instance; use HAVING)")
     if isinstance(e, Lit):
         v = e.value
         return lambda row: v
     if isinstance(e, Param):
         if e.index >= len(params):
-            raise BindError(f"參數不夠：第 {e.index + 1} 個 ? 沒有值")
+            raise BindError(f"too few parameters: the {e.index + 1}th ? has no value")
         v = params[e.index]
         return lambda row: v
 
@@ -257,8 +414,8 @@ def compile_expr(e, resolve, params=()):
         if e.op == "NOT":
             return lambda row: _not(f(row))
         if e.op == "-":
-            return lambda row: None if (v := f(row)) is None else -_num(v)
-        return f                                     # 正號
+            return lambda row: _negate(f(row))
+        return f                                     # unary plus changes nothing
     if isinstance(e, BinOp):
         op = e.op
         if op.endswith("BETWEEN"):
@@ -272,10 +429,10 @@ def compile_expr(e, resolve, params=()):
                 return _not(r) if neg else r
             return between
         if op.endswith("IN"):
-            x, vals = c(e.left), [c(v) for v in e.right]
+            x, items = c(e.left), [c(v) for v in e.right]
             if op.startswith("NOT"):
-                return lambda row: _not(_in(x(row), [f(row) for f in vals]))
-            return lambda row: _in(x(row), [f(row) for f in vals])
+                return lambda row: _not(_in(x(row), (f(row) for f in items)))
+            return lambda row: _in(x(row), (f(row) for f in items))
         a, b = c(e.left), c(e.right)
         if op == "AND":
             return lambda row: _and(a(row), b(row))
@@ -284,12 +441,15 @@ def compile_expr(e, resolve, params=()):
         if op in ("+", "-", "*", "/", "%"):
             return lambda row: _arith(op, a(row), b(row))
         if op == "||":
-            return lambda row: None if (x := a(row)) is None or (y := b(row)) is None else to_text(x) + to_text(y)
+            def concat(row):
+                x, y = a(row), b(row)
+                return None if x is None or y is None else to_text(x) + to_text(y)
+            return concat
         if op.endswith("LIKE"):
             if op.startswith("NOT"):
                 return lambda row: _not(like(a(row), b(row)))
             return lambda row: like(a(row), b(row))
-        if op in ("IS", "IS NOT"):                   # 把 NULL 當成一個值來比較，結果不會是 UNKNOWN
+        if op in ("IS", "IS NOT"):                   # NULL compared as a value: never UNKNOWN
             def is_same(row):
                 x, y = a(row), b(row)
                 same = (x is None and y is None) or (x is not None and y is not None and compare(x, y) == 0)
@@ -300,7 +460,7 @@ def compile_expr(e, resolve, params=()):
         if op in tests:
             t = tests[op]
             return lambda row: None if (k := compare(a(row), b(row))) is None else int(t(k))
-        raise NotSupported(f"不支援運算子 {op}")
+        raise NotSupported(f"the operator {op} is not supported")
     if isinstance(e, Case):
         whens = [(c(w), c(v)) for w, v in e.whens]
         default = c(e.default) if e.default is not None else (lambda row: None)
@@ -315,45 +475,115 @@ def compile_expr(e, resolve, params=()):
         if e.name == "CAST":
             f, target = c(e.args[0]), e.args[1].value
             return lambda row: _cast(f(row), target)
-        fn = FUNCTIONS[e.name][0]
         args = [c(a) for a in e.args]
-        return lambda row: fn(*(g(row) for g in args))
-    raise NotSupported(f"不支援的運算式 {e!r}")
+        if e.name in ("COALESCE", "IFNULL"):
+            def coalesce(row):
+                for g in args:
+                    if (v := g(row)) is not None:
+                        return v
+                return None
+            return coalesce
+        fn = FUNCTIONS[e.name][0]
+        return lambda row: fn(*[g(row) for g in args])
+    raise NotSupported(f"unsupported expression {e!r}")
 
 
-# ---------------------------------------------------------------- 彙總
+# ---------------------------------------------------------------- aggregates
+def _summand(v):
+    """The value SUM and AVG add for v, as SQLite: a number as it is; a TEXT that is an integer within 64 bits,
+    with nothing but spaces around it, that INTEGER; any other TEXT the REAL of its numeric prefix ('5abc'
+    adds 5.0, 'abc' adds 0.0)."""
+    if not isinstance(v, str):
+        return v
+    if _INTEGER_TEXT.fullmatch(v) and INT_MIN <= (n := int(v)) <= INT_MAX:
+        return n
+    return float(_num(v))
+
+
 class Aggregate:
-    """一個彙總函數在一組裡的累積狀態（第 8 章的演算法 8.3.18：彙總的初值、累加、結束三步）。"""
+    """The state of one aggregate (COUNT, SUM, AVG, MIN or MAX, maybe with DISTINCT) over a group.
 
-    def __init__(self, name: str, star: bool, distinct: bool):
+    An aggregate is computed in four steps: an initial state (the constructor), a step for each input value
+    (add), a merge of two states (merge), and the final value (result). SUM and AVG keep the sum of the
+    INTEGERs exactly and the sum of the REALs in floating point; so the state of a bag of values does not
+    depend on the order in which they were added or merged, except for the rounding in the sum of the REALs,
+    whose additions are not associative, and, for MIN, MAX and DISTINCT, which of two equal values of different
+    types or signs (2 and 2.0, 0.0 and -0.0) is kept. A group may therefore be split into parts, each part aggregated
+    apart, and the states merged in any order (Chapter 8's parallel aggregation)."""
+
+    def __init__(self, name: str, star: bool = False, distinct: bool = False):
         self.name, self.star, self.distinct = name, star, distinct
-        self.n, self.total, self.best, self.seen = 0, 0, None, set()
+        self.n = 0                                   # the values counted; for COUNT(*) the rows
+        self.isum = 0                                # SUM, AVG: the sum of the INTEGERs, exact
+        self.rsum = 0.0                              # SUM, AVG: the sum of the REALs, in floating point
+        self.real = False                            # SUM, AVG: has a REAL been added?
+        self.best = None                             # MIN, MAX: the smallest or largest so far
+        self.seen = set()                            # DISTINCT: the values met so far
 
     def add(self, v) -> None:
-        if self.star:                                # COUNT(*)：連 NULL 的列也算
+        if self.star:                                # COUNT(*): rows with NULLs count too
             self.n += 1
             return
-        if v is None:                                # 其餘的彙總都跳過 NULL
+        if v is None:                                # the other aggregates skip NULL
             return
         if self.distinct:
             if v in self.seen:
                 return
             self.seen.add(v)
+        self._take(v)
+
+    def _take(self, v) -> None:
         self.n += 1
         if self.name in ("SUM", "AVG"):
-            self.total += _num(v)
+            x = _summand(v)
+            if isinstance(x, int):
+                self.isum += x
+            else:
+                self.rsum, self.real = self.rsum + x, True
         elif self.name in ("MIN", "MAX"):
-            k, best = sort_key(v), None if self.best is None else sort_key(self.best)
-            if best is None or (k < best if self.name == "MIN" else k > best):
+            k = compare(v, self.best) if self.best is not None else None
+            if self.best is None or (k < 0 if self.name == "MIN" else k > 0):
                 self.best = v
+
+    def merge(self, other: "Aggregate") -> "Aggregate":
+        """Merge other's state into this one, giving the state of both inputs together; returns self."""
+        if self.distinct:                            # a value both parts met counts once
+            for v in other.seen:
+                if v not in self.seen:
+                    self.seen.add(v)
+                    self._take(v)
+            return self
+        self.n += other.n
+        self.isum, self.rsum, self.real = self.isum + other.isum, self.rsum + other.rsum, self.real or other.real
+        if other.best is not None:
+            k = compare(other.best, self.best) if self.best is not None else None
+            if self.best is None or (k < 0 if self.name == "MIN" else k > 0):
+                self.best = other.best
+        return self
+
+    def total(self):
+        """The sum: the INTEGER sum while no REAL was added; otherwise the REAL nearest to the exact sum of the
+        two parts (or Inf, or NULL for Inf - Inf)."""
+        if not self.real:
+            return self.isum
+        if math.isinf(self.rsum) or math.isnan(self.rsum):
+            return None if math.isnan(self.rsum) else self.rsum
+        try:
+            return float(self.isum + Fraction(self.rsum))
+        except OverflowError:                        # beyond the largest REAL
+            return math.copysign(math.inf, self.rsum)
 
     def result(self):
         if self.name == "COUNT":
             return self.n
         if self.n == 0:
-            return None                              # 沒有非 NULL 的值：SUM、AVG、MIN、MAX 都是 NULL
+            return None                              # no value that is not NULL: SUM, AVG, MIN, MAX are NULL
         if self.name == "SUM":
-            return self.total
+            total = self.total()
+            if isinstance(total, int) and not INT_MIN <= total <= INT_MAX:
+                raise DataError("integer overflow")
+            return total
         if self.name == "AVG":
-            return self.total / self.n
+            total = self.total()
+            return None if total is None else float(total) / self.n   # as SQLite: the sum as a REAL, divided
         return self.best

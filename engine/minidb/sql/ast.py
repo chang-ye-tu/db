@@ -1,38 +1,53 @@
-"""抽象語法樹（AST）：剖析樹（parse tree）去掉標點與文法細節之後，留下的語意結構。
+"""The abstract syntax tree (AST): the structure of a statement's meaning, without the punctuation and the
+details of the grammar that the parse tree keeps (Chapter 8 compares the two).
 
-第 8 章的定義 8.1.2（剖析樹）與 8.1.3（AST）說明兩者的差別。運算式的節點是 frozen dataclass，可以當 dict 的鍵
-（GROUP BY 與彙總要比對「同一個運算式」）；敘述（statement）的節點是一般的 dataclass。
-本檔也負責把 AST 印回 SQL（sql、to_sql）與印成關聯代數（to_ra）。
+The nodes of expressions are frozen dataclasses, so they can be keys of a dict: GROUP BY and the aggregates
+need to recognize "the same expression". The nodes of statements are ordinary dataclasses. This module also
+prints an AST back as SQL (sql, to_sql) and as relational algebra (to_ra).
+
+Printing back: sql(e) is SQL text for any expression node, and to_sql(s) for a Select. Parsing the printed
+text gives an AST equal to the original one when its constants are integers within 64 bits, finite reals and
+strings, and its operators the binary ones folded by the parser (Chapter 8 proves it). Other ASTs print too,
+but may come back different: the real 1e999 prints as inf, which is read as a column name; x IS NULL comes
+back as a Unary node, though it may have been built as a BinOp.
 """
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 
 from .sqlite_parser.SQLiteLexer import SQLiteLexer
 
 
-# ---------------------------------------------------------------- 運算式
+# ---------------------------------------------------------------- expressions
 @dataclass(frozen=True)
-class Col:                        # 還沒解析的欄名：name 或 table.name
+class Col:                        # a column not yet resolved: name or table.name
     table: str | None
     name: str
-    quoted: bool = field(default=False, compare=False)   # 是否加了雙引號：不算在相等與雜湊之內
+    quoted: bool = field(default=False, compare=False)   # written in double quotes; not part of == or hash
 
 
 @dataclass(frozen=True)
-class ColRef:                     # binder 解析過的欄：FROM 的第 rel 張表的第 col 欄
+class ColRef:                     # a column the binder resolved: column col of item rel of FROM
     rel: int
     col: int
     label: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Lit:
     value: object                 # int | float | str | None
 
+    # a constant equals another only with the same type and the same written value: 2 and 2.0, and 0.0 and
+    # -0.0, are different constants (y / 2 and y / 2.0; y * 0.0 and y * -0.0)
+    def __eq__(self, other):
+        return isinstance(other, Lit) and (type(self.value), repr(self.value)) == (type(other.value), repr(other.value))
+
+    def __hash__(self):
+        return hash((type(self.value), repr(self.value)))
+
 
 @dataclass(frozen=True)
-class Param:                      # 參數 ?：執行時才代入值（U05 的參數化查詢）
+class Param:                      # the parameter ?, given its value when the statement runs (Chapter 5)
     index: int
 
 
@@ -52,26 +67,27 @@ class Func:
 class BinOp:
     op: str
     left: object
-    right: object                 # BETWEEN：(下界, 上界)；IN：(值, ...)
+    right: object                 # BETWEEN: (low, high); IN: (value, ...)
 
 
 @dataclass(frozen=True)
 class Unary:
-    op: str                       # '-'、'+'、'NOT'、'IS NULL'、'IS NOT NULL'
+    op: str                       # '-', '+', 'NOT', 'IS NULL', 'IS NOT NULL'
     operand: object
 
 
 @dataclass(frozen=True)
 class Case:
-    whens: tuple                  # ((條件, 結果), ...)
+    whens: tuple                  # ((condition, result), ...)
     default: object | None
 
 
+EXPRESSIONS = (Col, ColRef, Lit, Param, Star, Func, BinOp, Unary, Case)
 AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 
 
 def is_aggregate(e) -> bool:
-    """彙總函數的呼叫？MIN、MAX 有兩個以上的參數時是純量函數（SQLite 的寫法）。"""
+    """Is e a call of an aggregate? MIN and MAX with two or more arguments are scalar functions (as in SQLite)."""
     return (isinstance(e, Func) and e.name in AGGREGATES
             and (e.name not in ("MIN", "MAX") or len(e.args) == 1))
 
@@ -81,8 +97,8 @@ def is_aggregate(e) -> bool:
 class TableRef:
     name: str
     alias: str | None = None
-    indexed_by: str | None = None  # SQLite 的 INDEXED BY：指定索引
-    not_indexed: bool = False      # SQLite 的 NOT INDEXED：不用索引
+    indexed_by: str | None = None  # SQLite's INDEXED BY: use this index
+    not_indexed: bool = False      # SQLite's NOT INDEXED: use no index
 
 
 @dataclass
@@ -118,7 +134,7 @@ class Select:
     distinct: bool = False
 
 
-# ---------------------------------------------------------------- 其他敘述
+# ---------------------------------------------------------------- other statements
 @dataclass
 class ColumnDef:
     name: str
@@ -132,8 +148,8 @@ class ColumnDef:
 class CreateTable:
     name: str
     columns: list
-    primary_key: list = field(default_factory=list)   # 欄名
-    uniques: list = field(default_factory=list)       # [[欄名, ...], ...]
+    primary_key: list = field(default_factory=list)   # column names
+    uniques: list = field(default_factory=list)       # [[column name, ...], ...]
     if_not_exists: bool = False
 
 
@@ -157,14 +173,14 @@ class Drop:
 class Insert:
     table: str
     columns: list | None
-    rows: list | None = None      # VALUES 的每一列：[運算式, ...]
+    rows: list | None = None      # the rows of VALUES: [expression, ...]
     query: Select | None = None   # INSERT ... SELECT
 
 
 @dataclass
 class Update:
     table: TableRef
-    assignments: list             # [(欄名, 運算式), ...]
+    assignments: list             # [(column name, expression), ...]
     where: object | None = None
 
 
@@ -194,14 +210,77 @@ class Explain:
     stmt: object
 
 
-# ---------------------------------------------------------------- 印回 SQL
-# 關鍵字：文法的詞法規則中寫成一個字的 token（ABORT_ : 'ABORT'; 等），共 153 個，
-# 即 SQLite 的 147 個關鍵字（〈SQLite Keywords〉）加上 TRUE、FALSE、ROWID、STORED、STRICT、WITHIN
+# ---------------------------------------------------------------- walking an AST
+def children(e) -> list:
+    """The direct subexpressions of an expression."""
+    if isinstance(e, Func):
+        return list(e.args)
+    if isinstance(e, BinOp):
+        right = list(e.right) if isinstance(e.right, tuple) else [e.right]
+        return [e.left] + right
+    if isinstance(e, Unary):
+        return [e.operand]
+    if isinstance(e, Case):
+        return [x for pair in e.whens for x in pair] + ([e.default] if e.default is not None else [])
+    return []
+
+
+def expressions_in(node) -> list:
+    """The outermost expressions in a statement (or in any node), in the order of its fields."""
+    if isinstance(node, EXPRESSIONS):
+        return [node]
+    if is_dataclass(node):
+        return [e for f in fields(node) for e in expressions_in(getattr(node, f.name))]
+    if isinstance(node, (list, tuple)):
+        return [e for x in node for e in expressions_in(x)]
+    return []
+
+
+def nodes_of(e) -> list:
+    """Every node of an expression tree. It keeps its own stack, so a deep tree needs no deep recursion."""
+    out, stack = [], [e]
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        stack.extend(children(node))
+    return out
+
+
+def depth(e) -> int:
+    """The height of an expression tree, a leaf having height 1 (SQLite's "depth" of an expression)."""
+    best, stack = 0, [(e, 1)]
+    while stack:
+        node, d = stack.pop()
+        best = max(best, d)
+        stack.extend((c, d + 1) for c in children(node))
+    return best
+
+
+def params_in(stmt) -> int:
+    """The number of parameters ? in a statement; the parser numbers them 0, 1, ... in order."""
+    return sum(isinstance(n, Param) for e in expressions_in(stmt) for n in nodes_of(e))
+
+
+def aggregates_in(e, found: list) -> list:
+    """The calls of aggregates in an expression, in order of appearance and without repeats."""
+    if is_aggregate(e):
+        if e not in found:
+            found.append(e)
+        return found
+    for part in children(e):
+        aggregates_in(part, found)
+    return found
+
+
+# ---------------------------------------------------------------- printing back as SQL
+# The keywords: the tokens that the grammar's lexer rules spell as one word (ABORT_ : 'ABORT'; and so on), 153 in
+# all: SQLite's 147 keywords ("SQLite Keywords") and TRUE, FALSE, ROWID, STORED, STRICT, WITHIN.
 KEYWORDS = frozenset(s.strip("'") for s in SQLiteLexer.literalNames if re.fullmatch(r"'[A-Z_]+'", s))
 
 
 def ident(name: str) -> str:
-    """識別字：關鍵字（KEYWORDS，不分大小寫）或不是一般名稱時加上雙引號，其中的雙引號寫兩次。"""
+    """A name as SQL: in double quotes, with each double quote written twice, when it is a keyword (in any case)
+    or not an ordinary name."""
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name.upper() not in KEYWORDS:
         return name
     return '"' + name.replace('"', '""') + '"'
@@ -220,14 +299,14 @@ def literal(v) -> str:
 
 
 def sql(e, parent: int = 0) -> str:
-    """運算式 → SQL 文字；只在優先順序需要時加括號。"""
+    """An expression as SQL text, with parentheses only where the precedences need them."""
     if isinstance(e, Col):
         name = '"' + e.name.replace('"', '""') + '"' if e.quoted else ident(e.name)
-        return f"{ident(e.table)}.{name}" if e.table else name
+        return f"{ident(e.table)}.{name}" if e.table is not None else name
     if isinstance(e, ColRef):
         return e.label
     if isinstance(e, Star):
-        return f"{ident(e.table)}.*" if e.table else "*"
+        return f"{ident(e.table)}.*" if e.table is not None else "*"
     if isinstance(e, Lit):
         return literal(e.value)
     if isinstance(e, Param):
@@ -245,7 +324,7 @@ def sql(e, parent: int = 0) -> str:
         p = 3 if e.op == "NOT" else 9
         inner = sql(e.operand, p)
         s = f"NOT {inner}" if e.op == "NOT" else f"{e.op}{' ' if inner[:1] in '-+' else ''}{inner}"
-        return f"({s})" if p < parent else s       # "- -1" 不能寫成 "--1"：-- 是註解
+        return f"({s})" if p < parent else s       # "- -1", not "--1": -- starts a comment
     if isinstance(e, BinOp):
         if e.op.endswith("BETWEEN"):
             s, p = f"{sql(e.left, 5)} {e.op} {sql(e.right[0], 5)} AND {sql(e.right[1], 5)}", 4
@@ -255,21 +334,22 @@ def sql(e, parent: int = 0) -> str:
             p = PREC.get(e.op, 4)
             s = f"{sql(e.left, p)} {e.op} {sql(e.right, p + 1)}"
         return f"({s})" if p < parent else s
-    raise TypeError(f"不是運算式：{e!r}")
+    raise TypeError(f"not an expression: {e!r}")
 
 
 def source_sql(s) -> str:
     if isinstance(s, TableRef):
-        hint = f" INDEXED BY {ident(s.indexed_by)}" if s.indexed_by else " NOT INDEXED" if s.not_indexed else ""
-        return ident(s.name) + (f" AS {ident(s.alias)}" if s.alias else "") + hint
+        hint = (f" INDEXED BY {ident(s.indexed_by)}" if s.indexed_by is not None
+                else " NOT INDEXED" if s.not_indexed else "")
+        return ident(s.name) + (f" AS {ident(s.alias)}" if s.alias is not None else "") + hint
     j = {"INNER": "JOIN", "LEFT": "LEFT JOIN", "CROSS": "CROSS JOIN"}[s.kind]
     return f"{source_sql(s.left)} {j} {source_sql(s.right)}" + (f" ON {sql(s.on)}" if s.on is not None else "")
 
 
 def to_sql(sel: Select) -> str:
-    """SELECT 的 AST → SQL 文字（用來檢查 AST 保留了原句的意思）。"""
+    """A SELECT's AST as SQL text (to check that the AST keeps the meaning of the statement)."""
     out = "SELECT " + ("DISTINCT " if sel.distinct else "")
-    out += ", ".join(sql(i.expr) + (f" AS {ident(i.alias)}" if i.alias else "") for i in sel.items)
+    out += ", ".join(sql(i.expr) + (f" AS {ident(i.alias)}" if i.alias is not None else "") for i in sel.items)
     if sel.source:
         out += " FROM " + source_sql(sel.source)
     if sel.where is not None:
@@ -285,43 +365,18 @@ def to_sql(sel: Select) -> str:
     return out
 
 
-# ---------------------------------------------------------------- 關聯代數
-def aggregates_in(e, found: list) -> list:
-    """運算式裡的彙總函數呼叫，依出現順序，不重複。"""
-    if is_aggregate(e):
-        if e not in found:
-            found.append(e)
-        return found
-    for part in children(e):
-        aggregates_in(part, found)
-    return found
-
-
-def children(e) -> list:
-    """運算式的直接子運算式。"""
-    if isinstance(e, Func):
-        return list(e.args)
-    if isinstance(e, BinOp):
-        right = list(e.right) if isinstance(e.right, tuple) else [e.right]
-        return [e.left] + right
-    if isinstance(e, Unary):
-        return [e.operand]
-    if isinstance(e, Case):
-        return [x for pair in e.whens for x in pair] + ([e.default] if e.default is not None else [])
-    return []
-
-
+# ---------------------------------------------------------------- relational algebra
 def to_ra(sel: Select):
-    """SELECT 的 AST → 關聯代數的運算子樹 (標籤, [子樹, ...])。
-    邏輯順序：FROM（⋈）→ WHERE（σ）→ GROUP BY（γ）→ HAVING（σ）→ ORDER BY（τ）→ SELECT（π）→ LIMIT；
-    有 DISTINCT 時先投影、去除重複，再排序（第 3 章的 SELECT 區塊的語意）。"""
+    """A SELECT's AST as a tree of relational algebra operators, (label, [subtree, ...]).
+    The logical order: FROM (⋈), WHERE (σ), GROUP BY (γ), HAVING (σ), ORDER BY (τ), SELECT (π), LIMIT;
+    with DISTINCT, project and remove duplicates first, then sort (the meaning of a SELECT block, Chapter 3)."""
     def src(s):
         if isinstance(s, TableRef):
             return (s.name + (f" AS {s.alias}" if s.alias else ""), [])
         sym = {"INNER": "⋈", "LEFT": "⟕", "CROSS": "×"}[s.kind]
         return (sym + (f"[{sql(s.on)}]" if s.on is not None else ""), [src(s.left), src(s.right)])
 
-    node = src(sel.source) if sel.source else ("（一列）", [])
+    node = src(sel.source) if sel.source else ("(one row)", [])
     if sel.where is not None:
         node = (f"σ[{sql(sel.where)}]", [node])
     aggs = []
@@ -338,7 +393,7 @@ def to_ra(sel: Select):
         node = (f"δ π[{proj}]", [node])
         if sel.order_by:
             node = (tau, [node])
-    else:                                            # 先排序，再逐列投影
+    else:                                            # sort first, then project row by row
         if sel.order_by:
             node = (tau, [node])
         node = (f"π[{proj}]", [node])
@@ -349,7 +404,7 @@ def to_ra(sel: Select):
 
 
 def ra_lines(node, prefix: str = "", last: bool = True, top: bool = True) -> list[str]:
-    """把運算子樹畫成文字樹。"""
+    """An operator tree drawn as lines of text."""
     label, kids = node
     out = [label if top else prefix + ("└─ " if last else "├─ ") + label]
     ext = "" if top else prefix + ("   " if last else "│  ")

@@ -1,36 +1,80 @@
-"""當機復原（第 9 章的演算法 9.4.10）：重做（redo）日誌裡的每一筆修改，再撤銷（undo）沒有完成的交易。
+"""Recovery after a crash (Chapter 9): redo every change in the log, then undo the transactions that did not
+finish.
 
-演算法與 DSC 的復原演算法相同，另外借用 ARIES 的頁 LSN 與補償紀錄（CLR）：
-  1. 重做（repeat history）：從最後一個 checkpoint 往後讀，把每一筆修改（包括 CLR）重做到頁上；
-     頁的 lsn 不小於紀錄的 lsn 時，表示效果已經在頁上，跳過（HeapFile.apply）。
-     同時找出沒有 commit 也沒有 abort 的交易：未完成的交易。
-  2. 撤銷：從日誌尾端往前，把未完成的交易的修改反過來做，每做一筆寫一筆 CLR；
-     已經被 CLR 撤銷過的紀錄跳過；遇到它的 begin 就寫一筆 abort，把它移出未完成的交易。
-索引的修改沒有寫進日誌（為了簡單）：復原之後，索引由 heap 重建。正確性是定理 9.4.16 與命題 9.4.17。
+The algorithm is the recovery algorithm of DSC, with two ideas of ARIES, page LSNs and compensation log records
+(CLRs):
+  1. Redo (repeating history): from the last checkpoint on, redo each change (CLRs too) onto its page; a page
+     whose LSN is not less than the record's has the change already and is left alone (HeapFile.apply).
+     Meanwhile, find the transactions with neither a commit nor an abort record: the losers.
+  2. Undo: from the end of the log backward, undo each change of a loser, writing a CLR for it; a record that a
+     CLR has undone already is skipped; at a loser's begin record, write abort and drop it from the losers.
+Changes to indexes are not logged (to keep the engine simple): after recovery, Database rebuilds the indexes
+from the heaps.
+
+Premises: the hypotheses (a)-(g) of Chapter 9's theorem on the correctness of recovery. Outside them, what
+recovery leaves is not specified.
+  (a) the log read after a crash is a prefix of the records appended to it, in order, and contains every record
+      that a returned flush wrote (WAL.records, in the crash model of Appendix C);
+  (b) each page of a heap file is changed in LSN order, each change made while the page is pinned and setting
+      the page's LSN to its record's (Database's latch and the pins see to it);
+  (c) no statement changes pages during a checkpoint;
+  (d) since the log last started again, only logged operations have changed the tables. DDL and Database.load
+      are not logged: each ends with a checkpoint that starts the log again, and a crash in the middle of one
+      leaves the tables it changes unspecified;
+  (e) the locks are on whole tables and the transactions follow rigorous two-phase locking (txn/lock.py; not
+      with Database(locking=False));
+  (f) the engine logs ahead of writing (the two rules in txn/wal.py), and crashes follow Appendix C's model;
+  (g) the log starts again durably (the new file synced before the rename, its directory after), and on
+      reopening the new LSNs continue after the largest LSN in the log and in the data file.
+Inputs: records, the log as WAL.records reads it; heap_of(name), the HeapFile of the table name; wal, the WAL
+that undo writes CLRs and abort records to.
 """
 
 UPDATES = ("insert", "delete", "newpage")
 
 
 def compensate(wal, heap, rec: dict, txn: int) -> dict:
-    """撤銷一筆 insert 或 delete（演算法 9.4.10 的撤銷）：寫一筆做相反動作的 CLR，並把它套用到頁上。傳回這筆 CLR。"""
+    """Undo one insert or delete: write a CLR that does the opposite and apply it to
+    the page. Returns the CLR."""
     if rec["type"] == "insert":
-        clr = wal.append(txn, "delete", table=rec["table"], rid=rec["rid"], before=rec["after"], undoes=rec["lsn"])
+        clr = wal.append(txn, "delete", table=rec["table"], rid=rec["rid"],
+                         before=rec["after"], undoes=rec["lsn"])
     else:
-        clr = wal.append(txn, "insert", table=rec["table"], rid=rec["rid"], after=rec["before"], undoes=rec["lsn"])
+        clr = wal.append(txn, "insert", table=rec["table"], rid=rec["rid"],
+                         after=rec["before"], undoes=rec["lsn"])
     heap.apply(clr)
     return clr
 
 
 def redo(records: list, heap_of) -> set:
-    """重做（演算法 9.4.10 的第一個迴圈）：重做最後一個 checkpoint 之後的每一筆修改；傳回未完成的交易的集合。
-
-    heap_of(表名) 傳回那張表的 HeapFile。"""
-    # 練習 U09-C：重做 redo（見本回的練習集）
-    raise NotImplementedError("練習 U09-C：重做 redo")
+    """Redo (the first loop of recovery): redo each change after the last checkpoint; return the set of losers."""
+    start, losers = 0, set()
+    for i, r in enumerate(records):
+        if r["type"] == "checkpoint":
+            start, losers = i + 1, set(r["active"])
+    for r in records[start:]:
+        if r["type"] == "begin":
+            losers.add(r["txn"])
+        elif r["type"] in ("commit", "abort"):
+            losers.discard(r["txn"])
+        elif r["type"] in UPDATES:
+            heap_of(r["table"]).apply(r)
+    return losers
 
 
 def undo(records: list, losers: set, heap_of, wal) -> list:
-    """撤銷（演算法 9.4.10 的第二個迴圈）：由後往前撤銷 losers 的修改（每一筆寫一筆 CLR），遇到 begin 寫 abort；傳回寫下的 CLR。"""
-    # 練習 U09-D：撤銷 undo（見本回的練習集）
-    raise NotImplementedError("練習 U09-D：撤銷 undo")
+    """Undo (the second loop of recovery): from the end backward, undo the losers' changes, a CLR for each, and
+    write abort at each loser's begin. Returns the CLRs written."""
+    done = {r["undoes"] for r in records if "undoes" in r}
+    clrs, losers = [], set(losers)
+    for r in reversed(records):
+        if not losers:
+            break
+        if r["txn"] not in losers:
+            continue
+        if r["type"] in ("insert", "delete") and "undoes" not in r and r["lsn"] not in done:
+            clrs.append(compensate(wal, heap_of(r["table"]), r, r["txn"]))
+        elif r["type"] == "begin":
+            wal.append(r["txn"], "abort")
+            losers.discard(r["txn"])
+    return clrs

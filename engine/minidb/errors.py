@@ -1,29 +1,34 @@
-"""引擎的例外。名稱仿照 Python DB-API（PEP 249）。"""
+"""The engine's exceptions. The names follow Python's DB-API (PEP 249)."""
 
 
 class Error(Exception):
-    """引擎所有例外的共同基底。"""
+    """The common base of the engine's exceptions."""
 
 
 class SQLSyntaxError(Error):
-    """SQL 文字不合文法。"""
+    """The SQL text does not follow the grammar."""
 
 
 class NotSupported(Error):
-    """合乎 SQL 文法，但超出這個引擎支援的子集。"""
+    """Grammatical SQL outside the subset this engine supports."""
 
 
 class BindError(Error):
-    """名稱找不到、有歧義，或用法不對（例如沒有放進 GROUP BY 的欄）。"""
+    """A name that is not found or is ambiguous, or is used wrongly (e.g. a column not in GROUP BY)."""
+
+
+class DataError(Error):
+    """A value out of range: an integer overflow in SUM or ABS, a hexadecimal literal that is too big, or a
+    parameter that is not NULL, an INTEGER, a REAL or a TEXT value."""
 
 
 class IntegrityError(Error):
-    """違反約束：NOT NULL、PRIMARY KEY、UNIQUE。"""
+    """A broken constraint: NOT NULL, PRIMARY KEY, UNIQUE."""
 
 
 class TransactionError(Error):
-    """交易的用法不對，例如沒有 BEGIN 就 COMMIT。"""
+    """A transaction used wrongly, e.g. COMMIT without BEGIN."""
 
 
 class DeadlockError(TransactionError):
-    """發生死結，這個交易被選為犧牲者，已經 rollback。"""
+    """A deadlock: this transaction was chosen as the victim and has been rolled back."""

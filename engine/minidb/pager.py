@@ -1,59 +1,70 @@
-"""Pager：資料庫檔案就是一頁接一頁的陣列；以頁號讀寫，並計算讀寫了幾頁。
+"""Pager: a database file is an array of pages; it reads and writes whole pages by number and counts them.
 
-第 6 章的定義 6.1.1；附錄 C 的命題 C.3.4：寫進檔案（write）只是交給作業系統的頁快取，
-呼叫 sync（flush 再 fsync）之後，才保證資料已經在磁碟上。
+The I/O cost model of Chapter 6. The file is opened unbuffered, so each write is one system call that hands
+the page to the operating system's page cache; only after sync (os.fsync) is the page on the device
+(Appendix C, files and fsync).
+
+Inputs: page_size >= 1 (the slotted pages of minidb.page need 18 to 65,535); page numbers from 0 to
+n_pages - 1 for read, and below 2**32 - 1, the page number that page headers use for "none" (NONE).
+read outside the file raises IndexError; allocate past the last page number raises OverflowError.
 """
 
 import os
 from pathlib import Path
 
-from .page import PAGE_SIZE
+from .page import NONE, PAGE_SIZE
 
 
 class Pager:
-    """資料庫檔案（定義 6.1.1）：以頁號讀寫整頁，並數讀寫了幾頁、sync 了幾次。"""
+    """A database file: reads and writes whole pages by number, and counts reads,
+    writes and syncs."""
 
     def __init__(self, path, page_size: int = PAGE_SIZE, fsync: bool = True):
+        if page_size < 1:
+            raise ValueError(f"the page size must be positive, got {page_size}")
         self.path, self.page_size, self.fsync = Path(path), page_size, fsync
         self.path.touch()
-        self.file = open(self.path, "r+b")
+        self.file = open(self.path, "r+b", buffering=0)    # no buffer in the program
         self.n_pages = self.path.stat().st_size // page_size
         self.reads = self.writes = self.syncs = 0
 
     def read(self, page_no: int) -> bytes:
-        """讀第 page_no 頁（一次 I/O）。"""
+        """Read page page_no (one I/O)."""
         if not 0 <= page_no < self.n_pages:
-            raise IndexError(f"沒有第 {page_no} 頁（檔案有 {self.n_pages} 頁）")
+            raise IndexError(f"no page {page_no} (the file has {self.n_pages} pages)")
         self.reads += 1
-        self.file.seek(page_no * self.page_size)
-        return self.file.read(self.page_size).ljust(self.page_size, b"\0")  # 還沒寫過的頁全是 0
+        return self.peek(page_no)
 
     def peek(self, page_no: int) -> bytes:
-        """讀第 page_no 頁而不計入 reads（第 9 章：重新開啟時找出資料檔中最大的頁 LSN）。"""
+        """Read page page_no without counting it (Chapter 9: finding the largest page LSN on reopening)."""
         self.file.seek(page_no * self.page_size)
-        return self.file.read(self.page_size).ljust(self.page_size, b"\0")
+        return self.file.read(self.page_size).ljust(self.page_size, b"\0")   # a page never written is zeros
 
     def write(self, page_no: int, data: bytes) -> None:
-        """把一整頁寫到第 page_no 頁（一次 I/O）；sync 之前不保證已在磁碟上。"""
+        """Write a whole page to page page_no (one I/O); not on the device until sync."""
         assert len(data) == self.page_size
         self.writes += 1
         self.file.seek(page_no * self.page_size)
-        self.file.write(data)
+        view = memoryview(data)
+        while view:  # an unbuffered write may write less
+            view = view[self.file.write(view):]
         self.n_pages = max(self.n_pages, page_no + 1)
 
     def allocate(self) -> int:
-        """在檔尾預留一頁，傳回頁號；內容由呼叫者寫入。"""
+        """Reserve a page at the end of the file and return its number; the caller
+        writes it."""
+        if self.n_pages >= NONE:
+            raise OverflowError(f"no page numbers left: page {NONE} would mean 'none'")
         page_no = self.n_pages
         self.n_pages += 1
         return page_no
 
     def extend(self, page_no: int) -> None:
-        """確保第 page_no 頁存在（第 9 章的復原：日誌記得配置過、但當機前沒寫到檔案的頁）。"""
+        """Make page page_no exist (Chapter 9's recovery: a page the log allocated but the file lacks)."""
         self.n_pages = max(self.n_pages, page_no + 1)
 
     def sync(self) -> None:
-        """把作業系統的頁快取寫到磁碟（fsync）。"""
-        self.file.flush()
+        """Write the operating system's cached pages of this file to the device (fsync)."""
         if self.fsync:
             os.fsync(self.file.fileno())
         self.syncs += 1

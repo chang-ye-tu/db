@@ -1,17 +1,49 @@
-"""預寫日誌（write-ahead log，WAL）。
+"""The write-ahead log (WAL).
 
-完整內容第 9 章的定義 9.4.1。日誌是只往後加的檔案（資料庫檔名加上 -wal），每一行是一筆 JSON 紀錄：
+Chapter 9. The log is a file that only grows at its end (the database file's name with -wal appended), one JSON
+record a line, in UTF-8:
 
     {"lsn": 7, "txn": 2, "type": "insert", "table": "account", "rid": [3, 0], "after": [1, "A", 100]}
 
-type 是 begin、commit、abort、insert、delete、newpage、checkpoint 之一。
-撤銷時寫的補償紀錄（CLR）多一欄 "undoes"：它撤銷的是哪一筆。
+Every record has lsn, txn and type; the types and their other fields:
+    begin, commit, abort                 a transaction begins, commits, or has been rolled back
+    insert      table, rid, after        the row after was put at rid (a RID of Chapter 6, as a list)
+    delete      table, rid, before       the row before, at rid, was deleted
+    newpage     table, prev, page        page was allocated and chained after prev
+    checkpoint  active                   txn 0; the transactions open at the checkpoint, and "shutdown": true
+                                         on the checkpoint of a proper close
+An insert or delete written while undoing, a compensation log record (CLR), has one more field, undoes: the LSN
+of the record it undoes.
 
-WAL 的兩條規則（定義 9.4.2）：
-  1. dirty 的頁寫回之前，LSN 不大於它的頁 LSN 的紀錄都已寫到磁碟（buffer pool 寫回前呼叫 flush(頁的 lsn)）；
-  2. COMMIT 傳回之前，到它的 commit 紀錄為止的日誌都已寫到磁碟（commit 時呼叫 flush()）。
-append 只把紀錄放進記憶體裡的緩衝區；flush 才寫進檔案並 fsync。當機時，緩衝區裡的紀錄就沒了。
-fsync=False 時只寫進作業系統的頁快取、不等磁碟（示範時省時間；程式當掉不受影響，整台電腦當機就不保證了）。
+The two rules of write-ahead logging (Chapter 9):
+  1. before a dirty page is written back, every record with an LSN up to the page's LSN is on the device (the
+     buffer pool calls flush(the page's LSN) first);
+  2. before COMMIT returns, the log up to the commit record is on the device (commit calls flush()).
+append only puts a record into a buffer in memory; flush writes the buffer to the file and fsyncs it, and a
+crash loses the buffer. As in the pager, the file is opened unbuffered, so each write is a system call. With
+fsync=False, flush stops at the operating system's page cache: enough when only the process crashes (Appendix
+C), not when the computer does; the demonstrations use it to save time.
+
+Reading the log (records; also when opening). A line counts only if it ends in a newline, contains no zero
+byte, and parses as JSON. Reading stops at the first line that does not count, and the file is cut there; the
+cut is synced before anything is appended. By Chapter 9's lemma on the log's prefix, in the crash model of
+Appendix C the lines that count are then a prefix of the records written to the file, and this prefix holds
+every record that a returned flush wrote: a crash leaves a record cut short without its newline, and a lost
+page as zeros.
+This module and the pager change files only through their names open and os, which Chapter 9's crash test
+(tests/test_crash.py) replaces with a recorder.
+
+Inputs:
+  * the fields of a record: None, int, float (inf and nan are written as Infinity and NaN, which json reads
+    back), str that UTF-8 can encode, and lists of these; the engine's rows are such lists. append writes the
+    line at once, so a value that json cannot write raises TypeError, and a str that UTF-8 cannot encode (a lone
+    surrogate) UnicodeEncodeError, and nothing is appended;
+  * LSNs are positive integers that strictly increase in the order append gives them. On opening, they
+    continue after the last record read and, by continue_after(lsn), after lsn, the largest page LSN of the
+    data file; a record lost in a crash is nowhere, so its LSN may be given again;
+  * flush(upto): an LSN, or None for the whole buffer; continue_after and restart_from only with an empty
+    buffer (else AssertionError);
+  * the operating system's calls succeed (after an OSError, the log is not specified).
 """
 
 import json
@@ -20,86 +52,105 @@ import threading
 from pathlib import Path
 
 
+def line(rec: dict) -> bytes:
+    """A record as a line of the log file."""
+    return (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_all(file, data: bytes) -> None:
+    """Write data to an unbuffered file."""
+    view = memoryview(data)
+    while view:                                      # an unbuffered write may write less
+        view = view[file.write(view):]
+
+
 class WAL:
-    """預寫日誌（定義 9.4.2；日誌與紀錄是定義 9.4.1）：記憶體中的緩衝區，加上磁碟上只往後加的檔案。"""
+    """The write-ahead log: a buffer in memory, and a file on disk that only grows at its end."""
 
     def __init__(self, path, fsync: bool = True):
         self.path, self.fsync = Path(path), fsync
-        self.lock = threading.Lock()                 # 保護緩衝區的 latch（定義 9.2.1）
-        self.buffer: list[dict] = []                 # 還沒寫到磁碟的紀錄
+        self.lock = threading.Lock()                 # the latch that protects the buffer (Chapter 9)
+        self.buffer: list[tuple[int, bytes]] = []    # (LSN, line) of the records not yet written
         self.flushes = 0
-        durable = self.records()
+        durable = self.records()                     # cuts off what does not count, before anything is appended
         self.next_lsn = durable[-1]["lsn"] + 1 if durable else 1
         self.flushed_lsn = self.next_lsn - 1
-        self.file = open(self.path, "a", encoding="utf-8")
+        self.file = open(self.path, "ab", buffering=0)     # no buffer in the program
 
     def continue_after(self, lsn: int) -> None:
-        """新的 LSN 要大於 lsn（重新開啟時傳入資料檔中最大的頁 LSN；定理 9.4.16 的前提 (g)）。"""
+        """Make every later LSN exceed lsn (on reopening: the largest page LSN of the data file, hypothesis (g)
+        of Chapter 9's theorem on recovery)."""
         with self.lock:
+            assert not self.buffer
             if lsn >= self.next_lsn:
                 self.next_lsn = lsn + 1
                 self.flushed_lsn = lsn
 
     def append(self, txn: int, type: str, **fields) -> dict:
-        """加一筆紀錄（只到緩衝區），傳回這筆紀錄（含 lsn）。"""
+        """Add a record (to the buffer only) and return it, with its LSN."""
         with self.lock:
             rec = {"lsn": self.next_lsn, "txn": txn, "type": type, **fields}
+            self.buffer.append((rec["lsn"], line(rec)))  # TypeError before anything changes
             self.next_lsn += 1
-            self.buffer.append(rec)
             return rec
 
     def flush(self, upto: int | None = None) -> None:
-        """把緩衝區的紀錄寫進檔案並 fsync。upto 已經在磁碟上時什麼都不做。"""
+        """Write the buffer to the file and fsync it. Nothing to do if the record upto is on disk already."""
         with self.lock:
             if not self.buffer or (upto is not None and upto <= self.flushed_lsn):
                 return
-            self.file.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in self.buffer))
-            self.file.flush()
+            write_all(self.file, b"".join(text for _, text in self.buffer))
             if self.fsync:
                 os.fsync(self.file.fileno())
-            self.flushed_lsn = self.buffer[-1]["lsn"]
+            self.flushed_lsn = self.buffer[-1][0]
             self.buffer.clear()
             self.flushes += 1
 
     def records(self) -> list[dict]:
-        """磁碟上的所有紀錄。最後一行若不完整（當機時只寫了一半），就把它截掉。"""
+        """The records on disk: the lines that count, by the rule above. The file is cut
+        after the last of them, and the cut synced (if fsync is on)."""
         if not self.path.exists():
             return []
         out, good = [], 0
         with open(self.path, "rb") as f:
-            for line in f:
-                try:
-                    out.append(json.loads(line))
-                except (json.JSONDecodeError, UnicodeDecodeError):
+            for text in f:                           # split at b"\n" only
+                if not text.endswith(b"\n") or b"\0" in text:
                     break
-                good += len(line)
+                try:
+                    out.append(json.loads(text))
+                except ValueError:                   # JSONDecodeError and UnicodeDecodeError
+                    break
+                good += len(text)
         if good < self.path.stat().st_size:
-            os.truncate(self.path, good)
+            with open(self.path, "r+b", buffering=0) as f:
+                f.truncate(good)
+                if self.fsync:
+                    os.fsync(f.fileno())             # synced before anything is appended
         return out
 
     def restart_from(self, rec: dict) -> None:
-        """checkpoint 時沒有進行中的交易（定義 9.4.5）：之前的紀錄都用不到了，日誌從這一筆重新開始。
-        以改名取代舊的檔案（附錄 C 的註）：新檔先 fsync 再改名，改名之後再 fsync 目錄。"""
+        """Start the log again from the checkpoint record rec, when no transaction is open (Chapter 9's
+        checkpoint): the records before it are no longer needed. The new file replaces the old one by a rename
+        (Appendix C): the new file is synced before the rename, and the directory after it."""
         with self.lock:
             assert not self.buffer
             self.file.close()
             tmp = self.path.with_name(self.path.name + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                f.flush()
+            with open(tmp, "wb", buffering=0) as f:
+                write_all(f, line(rec))
                 if self.fsync:
-                    os.fsync(f.fileno())             # 改名之前，新檔的內容已在磁碟上
+                    os.fsync(f.fileno())             # before the rename, the new file's content is on the device
             os.replace(tmp, self.path)
             if self.fsync:
                 fd = os.open(self.path.parent, os.O_RDONLY)
                 try:
-                    os.fsync(fd)                     # 改名之後，目錄的修改也在磁碟上
+                    os.fsync(fd)                     # after the rename, the directory's change is too
                 finally:
                     os.close(fd)
-            self.file = open(self.path, "a", encoding="utf-8")
+            self.file = open(self.path, "ab", buffering=0)
 
     def crash(self) -> None:
-        """模擬當機：緩衝區裡還沒寫到磁碟的紀錄消失。"""
+        """Simulate a crash: the records in the buffer, not yet written, are lost."""
         with self.lock:
             self.buffer.clear()
             self.file.close()

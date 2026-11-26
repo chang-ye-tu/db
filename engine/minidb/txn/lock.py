@@ -1,20 +1,39 @@
-"""Lock manager：嚴謹兩階段鎖定（rigorous 2PL）與死結偵測。
+"""The lock manager: rigorous two-phase locking, and the detection of deadlocks.
 
-完整內容第 9 章：引擎的表鎖（定義 9.2.2）、兩階段鎖定（定義 9.2.3）、等待圖與死結偵測（定義 9.3.1、演算法 9.3.3、命題 9.3.4）。
-資源（resource）可以是任何能當 dict 鍵的值；引擎鎖的是整張表，資源是 ("table", 表名)。
-兩種模式：S（共享鎖，讀）與 X（排他鎖，寫）。相容表（第 5 章的定義 5.3.4）：
+Chapter 9: the engine's table locks, two-phase locking, the wait-for graph and the detection of deadlocks. A
+resource is any hashable value; the engine locks whole tables, and a table's resource is ("table", its name).
+There are two modes, S (shared, for reading) and X (exclusive, for writing), compatible as in Chapter 5:
 
           S    X
-    S     ✓    ✗
-    X     ✗    ✗
+    S    yes   no
+    X     no   no
 
-交易拿到的鎖一直留到 commit 或 rollback 才一起放掉（嚴謹 2PL）：別的交易看不到還沒 commit 的修改。
+A transaction keeps every lock it gets until it commits or rolls back, and then releases them all (rigorous
+two-phase locking): no other transaction sees its changes before it commits.
 
-等不到鎖時，交易在條件變數上等待（附錄 C 的定義 C.4.3）；它在等待圖上有一條邊指向擋住它的每個交易。
-開始等待時（以及被叫醒而仍要等時）由它沿著等待圖找環：找到經過它的環就是死結，它成為犧牲者，拋出 DeadlockError。
-等待累計超過 timeout 秒，這一句以 TransactionError 失敗（定義 9.2.9）。
+A request that cannot be granted waits on a condition variable (Appendix C). While it waits, the wait-for graph
+has an edge from its transaction to each transaction that blocks it. When it starts to wait, and each time it
+wakes up and must wait again, it looks for a cycle through its transaction: if there is one, there is a
+deadlock, its transaction is the victim, and the request raises DeadlockError. A request that has waited
+timeout seconds in all raises TransactionError.
+
+Inputs:
+  * transactions: hashable values that can be ordered among themselves (the engine numbers them 1, 2, ...), each
+    making one request at a time;
+    messages print a transaction t as T{t};
+  * resources: hashable values (else TypeError);
+  * modes: S or X (else ValueError);
+  * timeout: seconds, from 0 to threading.TIMEOUT_MAX (else ValueError); with 0, a request that must wait
+    fails at once, after the check for a deadlock.
+At the edges of these ranges:
+  * a request for a mode the transaction holds already, or a weaker one (S while it holds X), returns at once;
+  * S becomes X (an upgrade) only when the transaction is the only holder; until then it waits;
+  * the timeout counts to a deadline set when the request starts to wait: waking up does not extend it;
+  * release_all for a transaction that holds no lock changes nothing;
+  * in a deadlock, only the requester whose wait closes the cycle is the victim; the others go on waiting.
 """
 
+import math
 import threading
 import time
 
@@ -24,80 +43,111 @@ S, X = "S", "X"
 
 
 def compatible(held: str, wanted: str) -> bool:
-    """別的交易持有 held 模式時，能不能再給 wanted 模式：只有 S 與 S 相容。"""
+    """Whether a lock in mode wanted can be granted while another transaction holds the mode held: only S and S."""
     return held == S and wanted == S
 
 
+def check_timeout(timeout) -> None:
+    """A lock timeout is a number of seconds from 0 to threading.TIMEOUT_MAX; anything else raises ValueError."""
+    if not (isinstance(timeout, (int, float)) and not math.isnan(timeout)
+            and 0 <= timeout <= threading.TIMEOUT_MAX):
+        raise ValueError(f"the lock timeout must be seconds from 0 to {threading.TIMEOUT_MAX}, got {timeout!r}")
+
+
 class LockManager:
-    """鎖表（定義 9.2.2）：每個資源由哪些交易以什麼模式持有，以及每個交易在等哪一個鎖。"""
+    """The lock table: which transactions hold each resource, in which mode, and which lock each waiting
+    transaction waits for."""
 
     def __init__(self, timeout: float = 10.0):
-        self.cond = threading.Condition()   # 保護鎖表的互斥鎖，以及等鎖用的條件變數
-        self.held: dict = {}          # 資源 → {交易: 模式}
-        self.waiting: dict = {}       # 交易 → (資源, 模式)：正在等的鎖
+        check_timeout(timeout)
+        self.cond = threading.Condition()   # the latch of the lock table, and the condition variable to wait on
+        self.held: dict = {}                # resource -> {transaction: mode}
+        self.waiting: dict = {}             # transaction -> (resource, mode): the lock it waits for
         self.timeout = timeout
-        self.log: list = []           # (交易, 動作, 資源, 模式)：給示範看的紀錄
+        self.log: list = []                 # (transaction, action, resource, mode), for the demonstrations
 
     def acquire(self, txn, resource, mode: str) -> None:
-        """取得鎖，拿不到就等；死結時拋出 DeadlockError，逾時拋出 TransactionError。"""
+        """Get a lock, waiting if necessary. Raises DeadlockError if the request closes a
+        cycle of waits, and TransactionError if it waits longer than the timeout."""
+        if mode not in (S, X):
+            raise ValueError(f"a lock's mode is S or X, not {mode!r}")
         with self.cond:
             mine = self.held.get(resource, {}).get(txn)
             if mine == X or mine == mode:
-                return                               # 已經有一樣強或更強的鎖
-            deadline = time.monotonic() + self.timeout   # 逾時以截止的時刻計，被叫醒幾次都一樣
+                return                               # it holds as strong a lock already
+            deadline = time.monotonic() + self.timeout   # one deadline for all its wake-ups
             while True:
                 if not self.blockers(txn, resource, mode):
-                    self.held.setdefault(resource, {})[txn] = mode   # S 升級成 X 也走這裡
+                    self.held.setdefault(resource, {})[txn] = mode   # upgrades S to X too
                     self.waiting.pop(txn, None)
-                    self.log.append((txn, "取得", resource, mode))
+                    self.log.append((txn, "lock", resource, mode))
                     return
                 first = txn not in self.waiting
                 self.waiting[txn] = (resource, mode)
                 cycle = self.find_cycle(txn)
                 if cycle:
                     del self.waiting[txn]
-                    self.log.append((txn, "死結", resource, mode))
-                    raise DeadlockError("死結：" + " → ".join(f"T{t}" for t in cycle + [txn])
-                                        + f"；T{txn} 被選為犧牲者")
+                    self.log.append((txn, "victim", resource, mode))
+                    raise DeadlockError("deadlock: "
+                                        + " → ".join(f"T{t}" for t in cycle + [txn])
+                                        + f"; T{txn} is the victim")
                 if first:
-                    self.log.append((txn, "等待", resource, mode))
+                    self.log.append((txn, "wait", resource, mode))
                 left = deadline - time.monotonic()
                 if left <= 0 or not self.cond.wait(left):
-                    if self.blockers(txn, resource, mode):   # 逾時的那一刻仍被擋住
+                    if self.blockers(txn, resource, mode):   # still blocked at the deadline
                         del self.waiting[txn]
-                        self.log.append((txn, "逾時", resource, mode))
+                        self.log.append((txn, "timeout", resource, mode))
                         what = resource[1] if isinstance(resource, tuple) else resource
-                        raise TransactionError(f"T{txn} 等 {what} 的 {mode} 鎖超過 {self.timeout} 秒")
+                        raise TransactionError(f"T{txn} waited more than {self.timeout} "
+                                               f"seconds for an {mode} lock on {what}")
 
     def blockers(self, txn, resource, mode: str) -> set:
-        """擋住這個請求的交易：持有 resource、而且模式與 mode 不相容的其他交易。"""
-        # 練習 U09-A：鎖的相容性 blockers（見本回的練習集）
-        raise NotImplementedError("練習 U09-A：鎖的相容性 blockers")
+        """The transactions that block this request: the others that hold resource in a mode incompatible
+        with mode."""
+        held = self.held.get(resource, {})
+        return {t for t, m in held.items() if t != txn and not compatible(m, mode)}
 
     def release_all(self, txn) -> None:
-        """交易結束（commit 或 rollback）：放掉它所有的鎖，叫醒等待的交易。"""
+        """The transaction has ended (committed or rolled back): release all its locks and wake the waiters."""
         with self.cond:
             for resource in list(self.held):
                 if self.held[resource].pop(txn, None) is not None:
-                    self.log.append((txn, "放掉", resource, None))
+                    self.log.append((txn, "unlock", resource, None))
                 if not self.held[resource]:
                     del self.held[resource]
             self.waiting.pop(txn, None)
             self.cond.notify_all()
 
     def wait_for_graph(self) -> dict:
-        """等待圖（定義 9.3.1）：等待中的交易 → 擋住它的交易的集合。"""
+        """The wait-for graph: each waiting transaction -> the set of transactions that
+        block it."""
         return {t: self.blockers(t, r, m) for t, (r, m) in self.waiting.items()}
 
     def find_cycle(self, start) -> list | None:
-        """由 start 沿著等待圖的邊做深度優先搜尋（演算法 B.9.8），走得回 start 就是死結：
-        傳回環上的交易（由 start 開始），沒有經過 start 的環時傳回 None。"""
-        # 練習 U09-B：死結偵測 find_cycle（見本回的練習集）
-        raise NotImplementedError("練習 U09-B：死結偵測 find_cycle")
+        """Depth-first search along the edges of the wait-for graph from start (Appendix B's search for a
+        cycle); a path back to start is a deadlock. Returns the transactions on the cycle, from start, or None
+        if no cycle passes through start."""
+        graph, path, seen = self.wait_for_graph(), [start], {start}
+
+        def dfs(t):
+            for u in sorted(graph.get(t, ())):
+                if u == start:
+                    return list(path)
+                if u not in seen:
+                    seen.add(u)
+                    path.append(u)
+                    found = dfs(u)
+                    if found:
+                        return found
+                    path.pop()
+            return None
+        return dfs(start)
 
 
 class NoLocks:
-    """不加鎖（第 9 章的示範：沒有鎖時會出現哪些異常；也用來在練習集裡準備資料）。"""
+    """No locks at all (Chapter 9: the anomalies that occur without locks; also preparing data in the
+    exercises)."""
 
     def __init__(self):
         self.log: list = []

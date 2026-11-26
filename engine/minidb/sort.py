@@ -1,15 +1,25 @@
-"""外部合併排序（external merge sort）：要排序的資料比記憶體大。
+"""External merge sort: sorting data larger than memory.
 
-第 7 章的演算法 7.6.5 與命題 7.6.6 推導成本。資料有 N 頁、記憶體有 B 頁：
+The ExternalSort of Chapter 7, with the cost the chapter proves. With N pages of data and B pages of memory:
 
-  * 第 0 趟：每次讀進 B 頁，在記憶體裡排好，寫成一個 run；共 ⌈N/B⌉ 個 run。
-  * 合併：每一趟把 B − 1 個 run 合併成一個（B − 1 頁當輸入緩衝區，1 頁當輸出緩衝區），
-    共 ⌈log_{B−1}⌈N/B⌉⌉ 趟。
-  * 每一趟讀、寫各 N 頁；最後一趟的結果直接交給下一個運算子，不寫回。
-    所以連同讀入原始資料，共讀寫 N(2⌈log_{B−1}⌈N/B⌉⌉ + 1) 頁。
+  * pass 0 reads B pages at a time, sorts them in memory and writes them as a run: ceil(N/B) runs;
+  * each merge pass merges B - 1 runs into one (B - 1 pages of input buffers, 1 page of output buffer):
+    ceil(log_{B-1} ceil(N/B)) passes;
+  * every pass reads and writes N pages, except that the last one hands its rows to the next operator without
+    writing them back; with the first reading of the data, N(2 ceil(log_{B-1} ceil(N/B)) + 1) pages in all.
 
-run 存在暫存檔裡，每一頁是一個 slotted page，以 Pager 讀寫，所以讀寫的頁數可以直接數。
-列的編碼預設用 AnyRow（每個值自帶型別），也可以傳入一張表的 Schema。
+These counts hold for rows of one length, as in the chapter's proposition. With rows of different lengths a
+run is packed into pages again after its rows are sorted (and again by each merge), so it may take a
+different number of pages than it was read from, and a pass may read and write a different number than N.
+
+The runs live in a temporary file of slotted pages, read and written through a Pager, so the pages read and
+written are counted exactly. Rows are encoded with AnyRow by default (each value carries its type: the sorter
+does not know the columns beforehand), or with a table's Schema.
+
+Inputs: memory_pages >= 3 (two input pages and one output page when merging), else ValueError; rows that the
+codec encodes (else its ValueError or TypeError) into a record that fits an empty page with its slot (else
+PageFullError); key, a function of a row whose values compare with each other. An ExternalSort sorts once: a
+second sort raises RuntimeError. Rows with equal keys come out in their input order (the sort is stable).
 """
 
 import tempfile
@@ -19,68 +29,70 @@ from .page import HEAP, PAGE_SIZE, SlottedPage
 from .pager import Pager
 from .record import AnyRow
 
-_END = object()                   # run 讀完的記號
+_END = object()                   # marks the end of a run
 
 
 class ExternalSort:
-    """演算法 ExternalSort：第 0 趟寫出 run，再以 MergeK 每趟合併 B − 1 個 run。"""
+    """ExternalSort: pass 0 writes the runs, then MergeK merges B - 1 runs at a time, pass after pass."""
 
     def __init__(self, key, memory_pages: int, page_size: int = PAGE_SIZE, codec=None):
         if memory_pages < 3:
-            raise ValueError("記憶體至少要 3 頁：合併時 2 頁輸入、1 頁輸出")
+            raise ValueError("memory_pages must be at least 3: two input pages and one output page when merging")
         self.key, self.B, self.page_size = key, memory_pages, page_size
         self.codec = codec or AnyRow()
-        self.input_pages = 0        # 第 0 趟讀進的頁數，即 N
-        self.runs_after_pass = []   # 每一趟寫完之後有幾個 run
-        self.used = False           # 一個物件只排序一次：排完就刪除暫存檔，stats() 也只屬於那一次
+        self.input_pages = 0        # the pages read in pass 0, that is, N
+        self.runs_after_pass = []   # the number of runs after each pass that writes
+        self.used = False           # an object sorts once: its runs are deleted afterwards, and stats() is of that sort
         self._tmp = tempfile.TemporaryDirectory(prefix="minidb-sort-")
         self.pager = Pager(Path(self._tmp.name) / "runs", page_size)
 
     def sort(self, rows):
-        """依 key 排序後依序產生 rows 的每一列；rows 可以是任何 iterable（例如下層的運算子）。"""
+        """Generate the rows of rows in the order of key; rows may be any iterable (an operator below, say)."""
         if self.used:
-            raise RuntimeError("這個 ExternalSort 已經排序過一次；每次排序請建一個新的 ExternalSort")
+            raise RuntimeError("this ExternalSort has already sorted once; make a new ExternalSort for each sort")
         self.used = True
         try:
             runs = []
             for load, pages, more in self._memory_loads(rows):
                 self.input_pages += pages
-                if not runs and not more:            # 放得進記憶體：不必寫 run
+                if not runs and not more:            # it fits in memory: no run is written
                     yield from load
                     return
-                runs.append(self._write_run(load))   # 寫成 run 之後才讀下一批：記憶體裡一次只有一批
+                runs.append(self._write_run(load))   # written before the next load is read: one load in memory at a time
             if not runs:
                 return
             self.runs_after_pass.append(len(runs))
             k = self.B - 1
-            while len(runs) > k:                     # 中間的合併趟：結果寫回暫存檔
+            while len(runs) > k:                     # the passes before the last: their results are written back
                 runs = [self._write_run(self._merge(runs[i:i + k])) for i in range(0, len(runs), k)]
                 self.runs_after_pass.append(len(runs))
-            yield from self._merge(runs)             # 最後一趟：直接交出去
+            yield from self._merge(runs)             # the last pass: the rows are handed on
         finally:
             self.close()
 
     def stats(self) -> dict:
-        """讀寫的頁數：N（第 0 趟讀入）、run 的讀寫、每一趟之後的 run 數與總 I/O。"""
+        """The pages read and written: N (read in pass 0), the reads and writes of runs, the runs after each pass
+        and the total I/O."""
         return {"N": self.input_pages, "B": self.B, "runs_after_pass": self.runs_after_pass,
                 "passes": len(self.runs_after_pass) + 1,
                 "run_reads": self.pager.reads, "run_writes": self.pager.writes,
                 "total_io": self.input_pages + self.pager.reads + self.pager.writes}
 
     def close(self) -> None:
-        """關閉並刪除存放 run 的暫存檔。"""
+        """Close and delete the temporary file of the runs."""
         if not self.pager.file.closed:
             self.pager.close(sync=False)
             self._tmp.cleanup()
 
-    # ------------------------------------------------------------- 第 0 趟
+    # ------------------------------------------------------------- pass 0
     def _memory_loads(self, rows):
-        """第 0 趟：每次讀進至多 B 頁的列（以 slotted page 計算），排好後交出 (這一批, 頁數, 後面還有沒有列)。"""
+        """Pass 0: read rows of at most B pages at a time (counted as slotted pages), and
+        give out (this load, sorted; its pages; whether rows remain)."""
         load, page, pages = [], SlottedPage.new(HEAP, self.page_size), 1
         for row in rows:
             rec = self.codec.encode(row)
             if not page.fits(rec):
-                if pages == self.B:                  # 記憶體滿了：這一列留給下一批
+                if pages == self.B:  # memory is full: this row goes to the next load
                     yield sorted(load, key=self.key), pages, True
                     load, pages = [], 0
                 page, pages = SlottedPage.new(HEAP, self.page_size), pages + 1
@@ -89,9 +101,9 @@ class ExternalSort:
         if load:
             yield sorted(load, key=self.key), pages, False
 
-    # ------------------------------------------------------------- run 的讀寫
+    # ------------------------------------------------------------- reading and writing runs
     def _write_run(self, rows) -> list[int]:
-        """把已排序的列寫成一個 run，傳回它的頁號；記憶體裡只用一頁當輸出緩衝區。"""
+        """Write sorted rows as a run and return its page numbers; one page of memory is the output buffer."""
         pages, page = [], SlottedPage.new(HEAP, self.page_size)
         for row in rows:
             rec = self.codec.encode(row)
@@ -109,17 +121,18 @@ class ExternalSort:
         return no
 
     def _read_run(self, pages: list[int]):
-        """依序讀一個 run 的每一頁；這個 run 在記憶體裡一次只佔一頁。"""
+        """Read the pages of a run in order; the run takes one page of memory at a time."""
         for no in pages:
             page = SlottedPage(bytearray(self.pager.read(no)))
             for _, rec in page.records():
                 yield self.codec.decode(rec)
 
-    # ------------------------------------------------------------- 合併
+    # ------------------------------------------------------------- merging
     def _merge(self, runs: list[list[int]]):
-        """合併幾個已排序的 run：每次從各 run 目前的第一列中取最小的交出。
+        """Merge sorted runs: each time, give out the smallest of the runs' current
+        first rows.
 
-        相同的鍵先交出前面的 run 的列，所以排序是穩定的。"""
+        Of equal keys, the row of the earlier run goes first, so the sort is stable."""
         streams = [self._read_run(r) for r in runs]
         heads = [next(s, _END) for s in streams]
         while True:

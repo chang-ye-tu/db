@@ -1,20 +1,38 @@
-"""B+ tree：每個節點是一頁（slotted page），槽依鍵排序。
+"""B+ trees: each node is a page, a slotted page whose slots are kept in key order.
 
-第 7 章的定義 7.1.4（B+ tree）、演算法 7.1.8（找葉，find_leaf）與 7.1.10（範圍查詢，range），
-以及命題 7.1.12（樹高的界限）；葉容量 L、分支上限 F 在這裡以 bytes 計（項目等長時就是個數）。
+The B+ tree of Chapter 7, with its searches FindLeaf (find_leaf) and RangeScan (range). The chapter's leaf
+capacity L and fanout limit F are counted here in bytes; with entries of equal length they are counts.
 
-  * 葉（LEAF）：每個槽是一個項目 (鍵, RID)，依 (鍵, RID) 排序；標頭的 next 指向右邊的葉。
-    鍵可以重複：同一個鍵的不同 RID 是不同的項目，所以項目兩兩不同。
-  * 內部節點（INNER）：標頭的 next 是最左邊的子節點 c0；第 i 個槽是 (分隔項目 s_i, 子節點 c_i)。
-    c0 放小於 s_1 的項目，c_i 放大於或等於 s_i、小於 s_{i+1} 的項目。
+  * A leaf (LEAF): each slot is an entry (key, RID), in the order of (key, RID); the header's next is the leaf
+    to the right. Keys may repeat: the entries of one key differ in their RIDs, so all entries are distinct.
+  * An inner node (INNER): the header's next is the leftmost child c0; slot i is (separator s_i, child c_i).
+    c0 holds the entries below s_1, and c_i those at least s_i and below s_{i+1}.
 
-搜尋從根往下，每一層讀一頁（visits 計算讀了幾個節點）；範圍查詢到了葉之後沿著葉鏈往右走。
-插入時葉放不下就分裂，分隔項目「複製」到上一層；內部節點放不下也分裂，中間的分隔項目「搬」到上一層。
-刪除只從葉移除項目，不合併節點。
+A search goes down from the root and reads one page a level (visits counts the nodes read); a range query
+then follows the leaf chain to the right. An insertion into a full leaf splits it and copies a separator up;
+a full inner node splits too and moves its middle separator up. A deletion only removes the entry from its
+leaf and merges no nodes, so the tree is a relaxed B+ tree (Chapter 7).
 
-分隔項目只在需要時帶 RID：左右兩邊的鍵不同時，分隔項目是 (鍵, LOW_RID)（PostgreSQL 稱為 suffix truncation）。
-根的頁號建立後就不變（catalog 只記一次）：根分裂時，把根的內容搬到新的一頁，根改寫成新的內部節點。
-鍵裡有 NULL 的列不放進索引（PostgreSQL 會放，見第 7.7 節）。
+A separator carries a RID only when it must: when the keys on its two sides differ, it is (key, LOW_RID)
+(PostgreSQL calls this suffix truncation). The root's page number never changes, so a catalog records it
+once: when the root splits, its content moves to a new page and the root becomes an inner node above the two
+halves. A row with a NULL in its key is not indexed (PostgreSQL's and SQLite's B-trees do index NULLs).
+
+Inputs: a key is a tuple that the key schema's check accepts: insert and build pass it through check, which
+raises ValueError or TypeError for a key of another length, type or range; delete and the searches do not check
+keys but compare them as Python tuples: a value that Python cannot compare with a stored one (a string for an
+INTEGER column) raises TypeError when a comparison is made, a float or a bool equal to a stored integer matches
+it (delete((3.0,), rid) removes the entry of 3), and a tuple of another length is taken as a prefix by the
+searches and matches nothing in delete. A key that contains None is skipped by insert, delete and build. An
+entry, as an inner-node record with its slot, takes at most max_entry = (page size - HEADER) // 4 bytes, so
+that both halves of a split fit; a longer one makes insert raise ValueError before any page changes, and build
+raise it when it reaches that entry, after it has allocated pages for the entries before it (those pages stay
+in the file, unused). A RID is a pair of integers (page, slot) with
+0 <= page < NONE and 0 <= slot <= 0xFFFF, else ValueError (LOW_RID is written as (NONE, 0xFFFF), which no RID
+uses). Inserting an entry that is already there changes nothing, and delete returns False for an entry that
+is not there. build takes the entries in strictly increasing (key, RID) order and 0.5 <= fill <= 1, else
+ValueError. lo and hi of range are prefixes of keys (tuples of the first columns' values) or None. One thread
+at a time (Chapter 9 adds the locks).
 """
 
 import struct
@@ -24,14 +42,21 @@ from .buffer import BufferPool
 from .page import HEADER, INNER, LEAF, NONE, SLOT, SlottedPage
 from .record import Schema
 
-_RID = struct.Struct(">IH")       # (頁號, 槽號)
+_RID = struct.Struct(">IH")       # (page number, slot number)
 _CHILD = struct.Struct(">I")
-LOW_RID = (-1, -1)                # 比任何 RID 都小：(鍵, LOW_RID) 排在這個鍵所有的項目之前
-_LOW_RID_CODE = (NONE, 0xFFFF)    # LOW_RID 在頁裡的寫法（真的 RID 不會用到頁號 NONE）
+LOW_RID = (-1, -1)                # below every RID: (key, LOW_RID) comes before all the entries of that key
+_LOW_RID_CODE = (NONE, 0xFFFF)    # how LOW_RID is written in a page (no real RID has the page number NONE)
+
+
+def _check_rid(rid: tuple) -> None:
+    """A RID is (page, slot) with 0 <= page < NONE and 0 <= slot <= 0xFFFF."""
+    if (len(rid) != 2 or not all(isinstance(x, int) and not isinstance(x, bool) for x in rid)
+            or not (0 <= rid[0] < NONE and 0 <= rid[1] <= 0xFFFF)):
+        raise ValueError(f"not a RID: {rid!r}; a RID is (page, slot) with 0 <= page < {NONE} and 0 <= slot <= 65535")
 
 
 class _Sorted:
-    """把一個節點看成排好序的序列：bisect 做二分搜尋時，只解碼比較到的那幾個槽（P2 的 bisect）。"""
+    """A node seen as a sorted sequence: when bisect searches it, only the slots it compares are decoded."""
 
     def __init__(self, node: SlottedPage, decode):
         self.node, self.decode = node, decode
@@ -48,7 +73,9 @@ def _used(page: SlottedPage) -> int:
 
 
 def _split_point(recs: list[bytes], lo: int, hi: int) -> int:
-    """分裂點 m：前 m 筆的 bytes 剛好達到全部的一半。鍵的長度不固定，所以按 bytes 分，不按個數分。"""
+    """The split point m: the first m records reach half of all the bytes. Keys
+    differ in length, so a node is split by bytes, not by count; m is kept between
+    lo and hi."""
     total, acc = sum(len(r) + SLOT for r in recs), 0
     for m, r in enumerate(recs, start=1):
         acc += len(r) + SLOT
@@ -58,7 +85,7 @@ def _split_point(recs: list[bytes], lo: int, hi: int) -> int:
 
 
 def _before_lo(key: tuple, lo, inclusive: bool) -> bool:
-    """key 在下界之前？lo 是鍵的前綴，只比較 key 的前 len(lo) 欄。"""
+    """Is key before the lower bound? lo is a prefix of keys: only the first len(lo) columns of key count."""
     if lo is None:
         return False
     head = key[:len(lo)]
@@ -66,7 +93,7 @@ def _before_lo(key: tuple, lo, inclusive: bool) -> bool:
 
 
 def _after_hi(key: tuple, hi, inclusive: bool) -> bool:
-    """key 在上界之後？hi 是鍵的前綴。"""
+    """Is key after the upper bound? hi is a prefix of keys."""
     if hi is None:
         return False
     head = key[:len(hi)]
@@ -74,79 +101,87 @@ def _after_hi(key: tuple, hi, inclusive: bool) -> bool:
 
 
 class BPlusTree:
-    """B+ tree（定義 7.1.4）：一個節點一頁；葉放 (鍵, RID)，內部節點放分隔項目與子節點，葉串成葉鏈。"""
+    """A B+ tree: one node a page; leaves hold (key, RID), inner nodes separators and children; the leaves form
+    the leaf chain."""
 
     def __init__(self, pool: BufferPool, root: int, key_schema: Schema):
         self.pool, self.root, self.key = pool, root, key_schema
-        self.visits = 0                              # 讀了幾個節點（= 幾頁）
+        self.visits = 0                              # the nodes (pages) read
         self._last_visit = None
-        # 一個項目最多佔可用空間的 1/4：分裂後的兩半一定放得下（習題 7.2.2）
+        # an entry takes at most a quarter of the usable space, so that both halves of a split fit (Chapter 7)
         self.max_entry = (pool.pager.page_size - HEADER) // 4
 
     @staticmethod
     def create(pool: BufferPool) -> int:
-        """配置一棵空樹（一片空的葉當根），傳回根的頁號。"""
+        """Allocate an empty tree (one empty leaf as the root) and return the root's page number."""
         f = pool.new_page(LEAF)
         pool.unpin(f.page_no)
         return f.page_no
 
-    # ------------------------------------------------------------- 編碼
+    # ------------------------------------------------------------- encoding
     def _leaf_rec(self, key: tuple, rid) -> bytes:
-        """(鍵, RID) → 葉的一個槽：RID 6 bytes，接著鍵的記錄。"""
+        """(key, RID) -> a slot of a leaf: the RID in 6 bytes, then the key's record."""
         return _RID.pack(*rid) + self.key.encode(key)
 
     def _leaf_entry(self, rec: bytes) -> tuple:
-        """葉的一個槽 → (鍵, RID)。"""
+        """A slot of a leaf -> (key, RID)."""
         return self.key.decode(rec[_RID.size:]), _RID.unpack_from(rec, 0)
 
     def _inner_rec(self, sep: tuple, child: int) -> bytes:
-        """(分隔項目, 子節點) → 內部節點的一個槽：子節點 4 bytes、RID 6 bytes，接著鍵的記錄。"""
+        """(separator, child) -> a slot of an inner node: the child in 4 bytes, the RID in 6, then the key's
+        record."""
         key, rid = sep
         rid = _LOW_RID_CODE if rid == LOW_RID else rid
         return _CHILD.pack(child) + _RID.pack(*rid) + self.key.encode(key)
 
     def _inner_entry(self, rec: bytes) -> tuple:
-        """內部節點的一個槽 → (分隔項目, 子節點)；分隔項目是一個 (鍵, RID)。"""
+        """A slot of an inner node -> (separator, child); a separator is a (key, RID)."""
         child = _CHILD.unpack_from(rec, 0)[0]
         rid = _RID.unpack_from(rec, _CHILD.size)
         rid = LOW_RID if rid == _LOW_RID_CODE else rid
         return (self.key.decode(rec[_CHILD.size + _RID.size:]), rid), child
 
     def _separator(self, left_last: bytes, right_first: bytes) -> tuple:
-        """葉分裂後要「複製」到上一層的分隔項目：右半的第一個項目。
-        左右兩邊的鍵不同時只取鍵，RID 記成 LOW_RID；找這個鍵時就直接走到右半，不必先讀左邊那一片葉。"""
+        """The separator that a leaf split copies up: the first entry of the right half. When the keys on the
+        two sides differ, only the key is kept and the RID becomes LOW_RID, so that a search for that key
+        goes straight to the right half without reading the left leaf first."""
         (left_key, _), (key, rid) = self._leaf_entry(left_last), self._leaf_entry(right_first)
         return (key, LOW_RID) if left_key < key else (key, rid)
 
     def _separator_of(self, rec: bytes) -> tuple:
-        """內部節點的一個槽 → 它的分隔項目。"""
+        """A slot of an inner node -> its separator."""
         return self._inner_entry(rec)[0]
 
     def _entries(self, node: SlottedPage) -> list:
-        """節點的全部項目，依槽的次序解碼：葉是 (鍵, RID)，內部節點是 (分隔項目, 子節點)。"""
+        """All of a node's entries, decoded in slot order: (key, RID) in a leaf, (separator, child) in an
+        inner node."""
         decode = self._leaf_entry if node.kind == LEAF else self._inner_entry
         return [decode(node.get(i)) for i in range(node.n_slots)]
 
     def _records_from(self, leaf: SlottedPage, target) -> list[bytes]:
-        """葉裡從第一個不小於 target 的項目開始的記錄（還沒解碼）；target 是 None 時從頭開始。"""
+        """The records of a leaf from its first entry not below target on, not decoded; all of them when target
+        is None."""
         start = 0 if target is None else bisect_left(_Sorted(leaf, self._leaf_entry), target)
         return [leaf.get(i) for i in range(start, leaf.n_slots)]
 
     def _visit(self, page_no: int):
-        """讀一個節點 = 讀一頁。緊接著再讀同一頁（例如找到葉之後讀它的項目）不重複計算。"""
+        """Reading a node is reading a page. A read of the page just read (as when a search goes on to read the
+        entries of the leaf it found) is not counted again."""
         if page_no != self._last_visit:
             self.visits += 1
             self._last_visit = page_no
         return self.pool.page(page_no)
 
-    # ------------------------------------------------------------- 搜尋
+    # ------------------------------------------------------------- search
     def _child_for(self, node: SlottedPage, target: tuple) -> int:
-        """內部節點中 target 所在的子節點：小於或等於 target 的分隔項目有 i 個，就往 c_i 走。"""
+        """The child of an inner node that holds target: with i separators at most target,
+        the child c_i."""
         i = bisect_right(_Sorted(node, self._separator_of), target)
         return node.next if i == 0 else _CHILD.unpack_from(node.get(i - 1), 0)[0]
 
     def find_leaf(self, target: tuple) -> int:
-        """演算法 FindLeaf：從根往下走到項目 target 所在（或應在）的葉，傳回葉的頁號。"""
+        """FindLeaf: go down from the root to the leaf that holds (or would hold) the
+        entry target, and return that leaf's page number."""
         no, self._last_visit = self.root, None
         while True:
             with self._visit(no) as node:
@@ -155,7 +190,7 @@ class BPlusTree:
                 no = self._child_for(node, target)
 
     def _leftmost_leaf(self) -> int:
-        """最左邊的葉：每一層都走第一個子節點 c_0，即 FindLeaf(T, −∞)。"""
+        """The leftmost leaf: the first child c_0 at every level, that is, FindLeaf(T, -inf)."""
         no, self._last_visit = self.root, None
         while True:
             with self._visit(no) as node:
@@ -164,44 +199,49 @@ class BPlusTree:
                 no = node.next
 
     def range(self, lo=None, hi=None, lo_inclusive=True, hi_inclusive=True):
-        """演算法 RangeScan：依序產生鍵在 lo 與 hi 之間的 (鍵, RID)。
+        """RangeScan: generate, in order, the (key, RID) whose keys lie between lo and hi.
 
-        lo、hi 是鍵的前綴（tuple），None 表示沒有這一側的界。例：索引鍵是 (room_id, start_at) 時，
-        range((3,), (3,)) 是 room_id = 3 的所有項目；range((3, t), (3,)) 再加上 start_at ≥ t。
-        """
+        lo and hi are prefixes of keys (tuples); None leaves that side unbounded. For
+        instance, with the key (room_id, start_at), range((3,), (3,)) gives every entry
+        with room_id = 3, and range((3, t), (3,)) those that also have start_at >= t."""
         first = (lo, LOW_RID) if lo is not None else None
         no = self.find_leaf(first) if first is not None else self._leftmost_leaf()
         while no != NONE:
             with self._visit(no) as leaf:
                 recs, no = self._records_from(leaf, first), leaf.next
-            first = None                             # 之後的葉都從頭讀
+            first = None                 # later leaves are read from their start
             for rec in recs:
                 key, rid = self._leaf_entry(rec)
                 if _after_hi(key, hi, hi_inclusive):
-                    return                           # 葉鏈依鍵排序：之後的都更大
+                    return               # the chain is sorted: all later keys are larger
                 if not _before_lo(key, lo, lo_inclusive):
                     yield key, rid
 
     def search(self, key: tuple) -> list:
-        """鍵等於 key 的所有 RID。"""
+        """The RIDs of all the entries whose key starts with key (equals it, for a whole key)."""
         return [rid for _, rid in self.range(tuple(key), tuple(key))]
 
-    # ------------------------------------------------------------- 插入
+    # ------------------------------------------------------------- insertion
     def insert(self, key: tuple, rid) -> None:
-        """演算法 Insert：沿找葉的路徑放入 (key, rid)；節點放不下就分裂，分裂往上傳，根分裂時樹長高一層。"""
+        """Insert: put (key, rid) into the leaf that FindLeaf reaches; a node that does
+        not hold it splits, splits travel up, and a split of the root makes the tree one
+        level taller."""
         key, rid = tuple(key), tuple(rid)
+        _check_rid(rid)
         if None in key:
-            return                                   # NULL 不放進索引
+            return                                   # NULL is not indexed
+        key = self.key.check(key)
         if len(self._inner_rec((key, rid), 0)) + SLOT > self.max_entry:
-            raise ValueError(f"索引鍵太長：一個項目最多 {self.max_entry} bytes")
+            raise ValueError(f"key too long: an entry takes at most {self.max_entry} bytes")
         self._last_visit = None
         split = self._insert(self.root, (key, rid))
         if split is None:
             return
-        # 根分裂，樹長高一層。根的頁號不變：根現在的內容（分裂後的左半）搬到新的一頁，
-        # 根改寫成只有兩個子節點的內部節點。
+        # The root split, and the tree grows a level. The root keeps its page number: its
+        # present content (the left half of the split) moves to a new page, and the root
+        # becomes an inner node with two children.
         sep, right = split
-        f = self.pool.new_page(LEAF)                 # 種類不要緊：下一行把根的整頁（含種類）複製過來
+        f = self.pool.new_page(LEAF)    # any kind: the next line copies the whole page
         with self.pool.page(self.root, dirty=True) as root:
             f.data[:] = root.data
             root.data[:] = SlottedPage.new(INNER, len(root.data)).data
@@ -210,14 +250,15 @@ class BPlusTree:
         self.pool.unpin(f.page_no, dirty=True)
 
     def _insert(self, no: int, entry: tuple):
-        """把 entry 放進以第 no 頁為根的子樹；這一頁分裂時傳回 (分隔項目, 新的右半頁號)。"""
+        """Put entry into the subtree rooted at page no; when this page splits, return
+        (separator, the page number of the new right half)."""
         with self._visit(no) as node:
             child = None if node.kind == LEAF else self._child_for(node, entry)
         if child is None:
             with self.pool.page(no, dirty=True) as leaf:
                 i = bisect_left(_Sorted(leaf, self._leaf_entry), entry)
                 if i < leaf.n_slots and self._leaf_entry(leaf.get(i)) == entry:
-                    return None                      # 已經在了
+                    return None                      # already there
                 rec = self._leaf_rec(*entry)
                 if leaf.fits(rec):
                     leaf.insert_at(i, rec)
@@ -236,14 +277,15 @@ class BPlusTree:
             return self._split_inner(node, i, rec)
 
     def _split_leaf(self, leaf: SlottedPage, i: int, rec: bytes):
-        """葉分裂（演算法 Insert）：把 rec 放進第 i 個位置，前 m 筆留在原來的葉，其餘搬到新的葉；
-        傳回 (分隔項目, 新的葉的頁號)，由上一層插入。"""
+        """A leaf split (Insert): put rec at position i, keep the first m records in this
+        leaf and move the others to a new leaf; return (separator, the new leaf's page
+        number), for the level above to insert."""
         recs = [leaf.get(k) for k in range(leaf.n_slots)]
         recs.insert(i, rec)
         m = _split_point(recs, 1, len(recs) - 1)
         f = self.pool.new_page(LEAF)
         right = SlottedPage(f.data)
-        right.next, leaf.next = leaf.next, f.page_no  # 葉鏈：leaf → right → 原本的下一片
+        right.next, leaf.next = leaf.next, f.page_no  # chain: leaf -> right -> old next
         leaf.clear()
         for k, r in enumerate(recs[:m]):
             leaf.insert_at(k, r)
@@ -253,8 +295,8 @@ class BPlusTree:
         return self._separator(recs[m - 1], recs[m]), f.page_no
 
     def _split_inner(self, node: SlottedPage, i: int, rec: bytes):
-        """內部節點分裂（演算法 Insert）：中間的分隔項目「搬」到上一層，
-        它的子節點成為右半的最左子節點。"""
+        """An inner split (Insert): the middle separator moves up to the level above, and
+        its child becomes the leftmost child of the right half."""
         recs = [node.get(k) for k in range(node.n_slots)]
         recs.insert(i, rec)
         m = _split_point(recs, 1, len(recs) - 2)
@@ -270,10 +312,11 @@ class BPlusTree:
         self.pool.unpin(f.page_no, dirty=True)
         return up, f.page_no
 
-    # ------------------------------------------------------------- 刪除
+    # ------------------------------------------------------------- deletion
     def delete(self, key: tuple, rid) -> bool:
-        """移除項目 (key, rid)，不合併節點。找到並移除時傳回 True。"""
+        """Remove (key, rid) from its leaf, merging no nodes; True if it was there."""
         entry = (tuple(key), tuple(rid))
+        _check_rid(entry[1])
         if None in entry[0]:
             return False
         with self.pool.page(self.find_leaf(entry), dirty=True) as leaf:
@@ -283,31 +326,47 @@ class BPlusTree:
                 return True
         return False
 
-    # ------------------------------------------------------- 由下而上建樹
+    # ------------------------------------------------------- building bottom-up
     @classmethod
     def build(cls, pool: BufferPool, key_schema: Schema, entries, fill: float = 0.9) -> int:
-        """演算法 BulkLoad（bulk loading）：由依 (鍵, RID) 排好的項目，由下而上建一棵樹，傳回根的頁號。
+        """BulkLoad (bulk loading): build a tree bottom-up from entries sorted by
+        (key, RID), and return the root's page number.
 
-        每一頁填到 fill 為止，就往右開新的一頁；葉層建好後，一層一層往上建內部節點，
-        直到這一層只剩一個節點，它就是根。
-        """
+        Each page is filled up to the fraction fill of the page, and then a new page is
+        started to its right; once the leaves are built, the inner nodes are built level
+        by level, until a level has one node: the root."""
         if not 0.5 <= fill <= 1:
-            raise ValueError("fill 要在 0.5 與 1 之間")
+            raise ValueError("fill must be between 0.5 and 1")
         tree = cls(pool, NONE, key_schema)
         limit = int(pool.pager.page_size * fill)
-        level, f, leaf, prev = [], None, None, None  # level：[(這一頁的第一個項目, 頁號)]
+        level, f, leaf, prev = [], None, None, None  # level: [(first entry, page_no)]
         for key, rid in entries:
             entry = (tuple(key), tuple(rid))
+            try:
+                _check_rid(entry[1])
+            except ValueError:
+                if f is not None:
+                    pool.unpin(f.page_no, dirty=True)
+                raise
             if None in entry[0]:
                 continue
+            try:
+                entry = (key_schema.check(entry[0]), entry[1])
+            except (ValueError, TypeError):
+                if f is not None:
+                    pool.unpin(f.page_no, dirty=True)
+                raise
             if prev is not None and entry <= prev:
                 if f is not None:
                     pool.unpin(f.page_no, dirty=True)
-                raise ValueError("bulk loading 的項目必須依 (鍵, RID) 由小到大排好")
-            if len(tree._inner_rec(entry, 0)) + SLOT > tree.max_entry:  # 與 insert 相同：分裂後兩半都放得下
+                raise ValueError("bulk loading needs the entries "
+                                 "in increasing (key, RID) order")
+            # as in insert: the entry fits in either half of a split
+            if len(tree._inner_rec(entry, 0)) + SLOT > tree.max_entry:
                 if f is not None:
                     pool.unpin(f.page_no, dirty=True)
-                raise ValueError(f"索引鍵太長：一個項目最多 {tree.max_entry} bytes")
+                raise ValueError(f"key too long: an entry takes at most "
+                                 f"{tree.max_entry} bytes")
             rec = tree._leaf_rec(*entry)
             if leaf is None or _used(leaf) + len(rec) + SLOT > limit:
                 new = pool.new_page(LEAF)
@@ -322,7 +381,7 @@ class BPlusTree:
         if leaf is None:
             return cls.create(pool)
         pool.unpin(f.page_no, dirty=True)
-        while len(level) > 1:                        # 每個節點：第一個子節點放在 next，其餘各佔一槽
+        while len(level) > 1:  # a node: its first child in next, a slot for each other
             upper, f, node = [], None, None
             for first, child in level:
                 rec = tree._inner_rec(first, child)
@@ -339,10 +398,11 @@ class BPlusTree:
             level = upper
         return level[0][1]
 
-    # ------------------------------------------------------------- 檢查
+    # ------------------------------------------------------------- checks
     def check(self) -> list[str]:
-        """檢查不變量，傳回發現的問題（空串列表示沒有問題）：
-        節點內依序、子樹的項目落在分隔項目之間、所有葉同深度、葉鏈依序串起所有的葉。"""
+        """Check the invariants and return the problems found (an empty list: none): each node in order, the
+        entries of each subtree between its separators, all leaves at one depth, and the leaf chain linking all
+        the leaves from left to right."""
         problems, depths, leaves = [], set(), []
 
         def walk(no, low, high, depth):
@@ -350,10 +410,10 @@ class BPlusTree:
                 entries, kind, first_child = self._entries(node), node.kind, node.next
             items = entries if kind == LEAF else [sep for sep, _ in entries]
             if any(a >= b for a, b in zip(items, items[1:])):
-                problems.append(f"第 {no} 頁的項目沒有由小到大")
+                problems.append(f"page {no}: the entries are not increasing")
             for x in items:
                 if (low is not None and x < low) or (high is not None and x >= high):
-                    problems.append(f"第 {no} 頁的 {x} 不在 [{low}, {high}) 之間")
+                    problems.append(f"page {no}: {x} is not in [{low}, {high})")
             if kind == LEAF:
                 depths.add(depth)
                 leaves.append(no)
@@ -365,16 +425,17 @@ class BPlusTree:
 
         walk(self.root, None, None, 0)
         if len(depths) > 1:
-            problems.append(f"葉不在同一層：深度 {sorted(depths)}")
+            problems.append(f"the leaves are not all at one depth: depths {sorted(depths)}")
         chain, loop = self._leaf_chain(len(leaves))
         if loop:
-            problems.append("葉鏈有環（某一片葉的 next 指回走過的葉）")
+            problems.append("the leaf chain has a cycle (a leaf's next points back to a leaf already passed)")
         elif chain != leaves:
-            problems.append("葉鏈的順序與樹中由左到右的順序不同")
+            problems.append("the leaf chain does not visit the leaves in the tree's left-to-right order")
         return problems
 
     def _leaf_chain(self, limit: int) -> tuple[list, bool]:
-        """沿著葉鏈走，傳回 (經過的頁號, 有沒有環)。回到走過的頁、或走了超過 limit 片，就停下來。"""
+        """Follow the leaf chain and return (the page numbers passed, whether there was a cycle). It stops at a
+        page already passed, or after more than limit leaves."""
         chain, seen, no = [], set(), self._leftmost_leaf()
         while no != NONE:
             if no in seen or len(chain) > limit:
@@ -386,9 +447,10 @@ class BPlusTree:
         return chain, False
 
     def dump(self, show=None) -> str:
-        """把樹一層一層畫成文字：每個節點是 [頁號: 鍵 ...]；內部節點列分隔項目的鍵，葉列項目的鍵。
+        """Draw the tree as text, a level a line: each node is [page number: keys ...]; an inner node lists the
+        keys of its separators, a leaf the keys of its entries.
 
-        show(key) 決定一個鍵怎樣印（預設印第一欄）。最後一行是葉鏈的順序。"""
+        show(key) says how a key is printed (by default its first column). The last line is the leaf chain."""
         show = show or (lambda key: str(key[0]) if len(key) == 1 else str(key))
         lines, level, depth, n_leaves = [], [self.root], 1, 0
         while level:
@@ -402,14 +464,14 @@ class BPlusTree:
                 else:
                     nodes.append(f"[{no}: " + " ".join(show(k) for (k, _), _ in entries) + "]")
                     below += [first] + [c for _, c in entries]
-            lines.append(f"第 {depth} 層  " + " ".join(nodes))
+            lines.append(f"level {depth}  " + " ".join(nodes))
             level, depth = below, depth + 1
         chain, loop = self._leaf_chain(n_leaves)
-        lines.append("葉鏈    " + " → ".join(str(no) for no in chain) + ("（有環）" if loop else ""))
+        lines.append("leaf chain  " + " -> ".join(str(no) for no in chain) + (" (a cycle)" if loop else ""))
         return "\n".join(lines)
 
     def height(self) -> int:
-        """樹高 h：根到葉的路徑上的節點數。"""
+        """The height h: the number of nodes on a path from the root to a leaf."""
         h, no = 1, self.root
         while True:
             with self.pool.page(no) as node:
@@ -418,7 +480,7 @@ class BPlusTree:
                 no, h = node.next, h + 1
 
     def stats(self) -> dict:
-        """樹高、各層的節點數、項目數，與葉的平均填滿率。"""
+        """The height, the nodes of each level, the number of entries, and the leaves' average fill."""
         per_level, fills, n, level = [], [], 0, [self.root]
         while level:
             per_level.append(len(level))

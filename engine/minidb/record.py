@@ -1,11 +1,21 @@
-"""記錄（record）：把一列的值編成位元組，再從位元組讀回來。
+"""Records: a row's values encoded as bytes, and read back.
 
-第 6 章的定義 6.2.1（記錄的格式）：NULL bitmap（每欄 1 bit，第 j 欄在第 j // 8 個 byte 的第 j % 8 位），
-接著依欄的順序放每個不是 NULL 的值：
+The record format of Chapter 6: a NULL bitmap (one bit a column; column j is bit j % 8 of byte j // 8),
+then each value that is not NULL, in column order:
 
-    INTEGER  8 bytes 有號整數（>q）
-    REAL     8 bytes 浮點數（>d）
-    TEXT     2 bytes 長度（>H），接著 UTF-8 bytes
+    INTEGER  8 bytes, a signed integer (>q)
+    REAL     8 bytes, a floating-point number (>d)
+    TEXT     a 2-byte length (>H), then the UTF-8 bytes
+
+Inputs: a schema has at least one column, each INTEGER, REAL or TEXT (else ValueError or TypeError).
+Schema.check accepts a row of the schema's length whose values fit their columns: INTEGER in
+[-2**63, 2**63), REAL any float or an int within a float's range, TEXT under 2**16 UTF-8 bytes, NULL only
+where allowed; otherwise it raises ValueError (count, NOT NULL, range) or TypeError (type).
+encode takes a row that check returned; decode takes bytes that encode produced for the same schema, and
+is unspecified on any other bytes.
+AnyRow.encode takes values that are None, an int in [-2**63, 2**63), a float, or a str under 2**16 UTF-8
+bytes; any other type (bool, bytes, ...) raises KeyError, and a larger int or str raises struct.error.
+AnyRow.decode takes bytes that AnyRow.encode produced, and is unspecified on any other bytes.
 """
 
 import struct
@@ -17,22 +27,24 @@ _INT, _REAL, _LEN = struct.Struct(">q"), struct.Struct(">d"), struct.Struct(">H"
 
 @dataclass(frozen=True)
 class Column:
-    """綱目中的一欄（定義 6.2.1）：名稱、型別、是否 NOT NULL。"""
+    """A column of a schema: its name, its type, and whether it is NOT NULL."""
     name: str
     type: str                 # "INTEGER" | "REAL" | "TEXT"
     not_null: bool = False
 
 
 class Schema:
-    """一張表（或一個索引鍵）的欄，以及它們的編碼與解碼。"""
+    """The columns of a table (or of an index key), and how a row of them is encoded and decoded."""
 
     def __init__(self, columns: list[Column]):
+        if not columns:
+            raise ValueError("a schema has at least one column")
         for c in columns:
             if c.type not in TYPES:
-                raise TypeError(f"不支援的型別 {c.type}；只有 {', '.join(TYPES)}")
+                raise TypeError(f"unsupported type {c.type}; only {', '.join(TYPES)}")
         self.columns = list(columns)
         self.names = [c.name for c in columns]
-        # 沒有 TEXT 欄時，每一列（沒有 NULL 的話）都是固定的格式，可以一次解開
+        # with no TEXT column, a row without NULLs has a fixed layout and is unpacked at once
         self._fixed = None if any(c.type == "TEXT" for c in columns) else \
             struct.Struct(">" + "".join("q" if c.type == "INTEGER" else "d" for c in columns))
 
@@ -42,39 +54,43 @@ class Schema:
     def index_of(self, name: str) -> int:
         lowered = [n.lower() for n in self.names]
         if name.lower() not in lowered:
-            raise KeyError(f"沒有欄 {name}")
+            raise KeyError(f"no column {name}")
         return lowered.index(name.lower())
 
     def check(self, values: tuple) -> tuple:
-        """檢查並轉換一列的值：個數、NOT NULL、型別（INTEGER 欄不收 3.5），
-        以及定義 6.2.1 的範圍：INTEGER 在 [-2**63, 2**63) 中，TEXT 的 UTF-8 編碼少於 2**16 個位元組。"""
+        """Check and convert a row: the number of values, NOT NULL, the types (an INTEGER column takes 3.0
+        but not 3.5), and the ranges: INTEGER in [-2**63, 2**63), TEXT under 2**16 UTF-8 bytes."""
         if len(values) != len(self.columns):
-            raise ValueError(f"應有 {len(self.columns)} 個值，得到 {len(values)} 個")
+            raise ValueError(f"expected {len(self.columns)} values, got {len(values)}")
         out = []
         for c, v in zip(self.columns, values):
             if v is None:
                 if c.not_null:
-                    raise ValueError(f"NOT NULL 約束：欄 {c.name} 不可為 NULL")
+                    raise ValueError(f"NOT NULL constraint: column {c.name} cannot be NULL")
             elif c.type == "INTEGER":
                 if isinstance(v, float) and v.is_integer():
                     v = int(v)
                 if not isinstance(v, int) or isinstance(v, bool):
-                    raise TypeError(f"欄 {c.name} 是 INTEGER，不能存 {v!r}")
+                    raise TypeError(f"column {c.name} is INTEGER and cannot hold {v!r}")
                 if not -2**63 <= v < 2**63:
-                    raise ValueError(f"欄 {c.name} 的值 {v} 不在 INTEGER 的範圍中")
+                    raise ValueError(f"column {c.name}: {v} is outside the range of INTEGER")
             elif c.type == "REAL":
                 if not isinstance(v, (int, float)) or isinstance(v, bool):
-                    raise TypeError(f"欄 {c.name} 是 REAL，不能存 {v!r}")
-                v = float(v)
+                    raise TypeError(f"column {c.name} is REAL and cannot hold {v!r}")
+                try:
+                    v = float(v)
+                except OverflowError:
+                    raise ValueError(f"column {c.name}: {v} is outside the range of REAL") from None
             elif not isinstance(v, str):
-                raise TypeError(f"欄 {c.name} 是 TEXT，不能存 {v!r}")
+                raise TypeError(f"column {c.name} is TEXT and cannot hold {v!r}")
             elif len(v.encode("utf-8")) >= 2**16:
-                raise ValueError(f"欄 {c.name} 的 TEXT 太長：UTF-8 編碼要少於 65536 個位元組")
+                raise ValueError(f"column {c.name}: TEXT too long; its UTF-8 must be under 65,536 bytes")
             out.append(v)
         return tuple(out)
 
     def encode(self, values: tuple) -> bytes:
-        """一列 → 記錄的 bytes（定義 6.2.1）：NULL bitmap，接著依欄序的值。"""
+        """A row -> the bytes of its record: the NULL bitmap, then the values in column
+        order."""
         nulls = bytearray((len(self.columns) + 7) // 8)
         body = bytearray()
         for j, (c, v) in enumerate(zip(self.columns, values)):
@@ -90,7 +106,7 @@ class Schema:
         return bytes(nulls) + bytes(body)
 
     def decode(self, data: bytes) -> tuple:
-        """記錄的 bytes → 一列（命題 6.2.2 的證明）；encode 的反函數。"""
+        """The bytes of a record -> the row; the inverse of encode."""
         k = (len(self.columns) + 7) // 8
         if self._fixed is not None and not any(data[:k]):
             return self._fixed.unpack_from(data, k)
@@ -116,14 +132,16 @@ class Schema:
 
 
 class AnyRow:
-    """欄的型別事先不知道的列（例如排序時運算式的結果）：每個值前面加一個 byte 記型別。
+    """Rows whose column types are not known in advance (e.g. the values of expressions when sorting):
+    each value is preceded by a byte that names its type.
 
-    SQLite 的記錄格式也是每個值各記型別（serial type），所以同一欄可以放不同型別的值。"""
+    SQLite's record format also gives each value its own type (the serial type), so a column can hold
+    values of different types."""
 
     _TAGS = {type(None): 0, int: 1, float: 2, str: 3}
 
     def encode(self, values) -> bytes:
-        """一列 → bytes：每個值前面記著自己的型別，所以不需要 Schema。"""
+        """A row -> bytes: each value carries its type, so no Schema is needed."""
         out = bytearray()
         for v in values:
             tag = self._TAGS[type(v)]
@@ -138,7 +156,7 @@ class AnyRow:
         return bytes(out)
 
     def decode(self, data) -> tuple:
-        """bytes → 一列；encode 的反函數。"""
+        """bytes -> the row; the inverse of encode."""
         out, pos = [], 0
         while pos < len(data):
             tag, pos = data[pos], pos + 1

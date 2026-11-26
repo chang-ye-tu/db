@@ -1,47 +1,63 @@
-"""頁（page）：固定大小的位元組陣列，以 slotted page 的格式存放記錄。
+"""Pages: fixed-size byte arrays that hold records in the slotted-page format.
 
-第 6 章的定義 6.2.3（slotted page）。標頭 13 bytes（big-endian）：
+The slotted page of Chapter 6. A 13-byte header (big-endian):
 
-    kind   B   頁的種類：HEAP（資料頁）、LEAF（B+ tree 的葉）、INNER（內部節點）
-    n      H   槽數
-    start  H   記錄區的起點；記錄從頁尾往前放
-    next   I   HEAP：下一頁；LEAF：右邊的葉；INNER：最左邊的子節點；沒有時為 NONE
-    lsn    I   最後一次修改這一頁的日誌序號（第 9 章）
+    kind   B   the kind of page: HEAP (a data page), LEAF (a leaf of a B+ tree), INNER (an inner node)
+    n      H   the number of slots
+    start  H   where the records begin; records are placed from the end of the page backward
+    next   I   HEAP: the next page; LEAF: the leaf to the right; INNER: the leftmost child; NONE if none
+    lsn    I   the log sequence number of the last change to the page (Chapter 9)
 
-標頭之後是槽陣列，每個槽 4 bytes：(位置, 長度)；長度 0 表示這個槽是空的。
+After the header comes the slot array, 4 bytes a slot: (position, length); length 0 means an empty slot.
 
-資料頁與索引頁用同一種格式，差別在槽的用法：
-  * 資料頁的槽號是記錄編號的一部分，必須穩定：刪除只把槽標成空的（insert、delete、compact）；
-  * 索引頁的槽依鍵排序，插入與刪除要搬動槽陣列（insert_at、remove_at）。
+Data pages and index pages share the format and differ in how they use slots:
+  * a data page's slot number is part of a row's address, so it must stay: deleting only empties the
+    slot (insert, delete, compact);
+  * an index page keeps its slots in key order, so inserting and removing move the slot array
+    (insert_at, remove_at).
+
+Inputs: a page has from 18 bytes (a header, one slot, one byte) to 65,535 bytes (the 2-byte fields of the
+header and the slots), else ValueError; a record has at least 1 byte (length 0 marks an empty slot), else
+ValueError; delete takes a slot of the slot array, else IndexError. insert and insert_at raise PageFullError
+(a ValueError) when a record does not fit even after compaction, and leave the page unchanged; put
+(Chapter 9) may have emptied slot i, compacted the page and dropped the empty slots at the end before it
+raises. insert_at and remove_at (Chapter 7) take 0 <= i <= n and 0 <= i < n and do not check them.
 """
 
 import struct
 
 PAGE_SIZE = 4096
 HEAP, LEAF, INNER = 1, 2, 3
-NONE = 0xFFFFFFFF                      # 「沒有下一頁」
+NONE = 0xFFFFFFFF                      # "no next page"
 
 _HEADER = struct.Struct(">BHHII")
 _SLOT = struct.Struct(">HH")
 HEADER, SLOT = _HEADER.size, _SLOT.size
-EMPTY_SLOT = bytes(SLOT)               # 空的槽：(位置, 長度) = (0, 0)
+EMPTY_SLOT = bytes(SLOT)               # an empty slot: (position, length) = (0, 0)
+MIN_PAGE, MAX_PAGE = HEADER + SLOT + 1, 0xFFFF
 _FIELDS = [(0, struct.Struct(">B")), (1, struct.Struct(">H")), (3, struct.Struct(">H")),
-           (5, struct.Struct(">I")), (9, struct.Struct(">I"))]   # 標頭各欄的位置與格式
+           (5, struct.Struct(">I")), (9, struct.Struct(">I"))]   # where each header field is, and its format
+
+
+class PageFullError(ValueError):
+    """The record does not fit in the page, even after compaction; the page is unchanged."""
 
 
 class SlottedPage:
-    """slotted page（定義 6.2.3）：包住一個 bytearray，直接修改它（不複製）。"""
+    """A slotted page: wraps a bytearray and changes it in place (no copy)."""
 
     def __init__(self, data: bytearray):
         self.data = data
 
     @classmethod
     def new(cls, kind: int, size: int = PAGE_SIZE) -> "SlottedPage":
+        if not MIN_PAGE <= size <= MAX_PAGE:
+            raise ValueError(f"a page has {MIN_PAGE} to {MAX_PAGE} bytes, got {size}")
         data = bytearray(size)
         _HEADER.pack_into(data, 0, kind, 0, size, NONE, 0)
         return cls(data)
 
-    # ------------------------------------------------------------- 標頭
+    # ------------------------------------------------------------- header
     def _get(self, field: int) -> int:
         offset, fmt = _FIELDS[field]
         return fmt.unpack_from(self.data, offset)[0]
@@ -56,44 +72,44 @@ class SlottedPage:
     next = property(lambda self: self._get(3), lambda self, v: self._set(3, v))
     lsn = property(lambda self: self._get(4), lambda self, v: self._set(4, v))
 
-    # ------------------------------------------------------------- 槽
+    # ------------------------------------------------------------- slots
     def slot(self, i: int) -> tuple[int, int]:
-        """第 i 個槽的 (位置, 長度)。"""
+        """Slot i's (position, length)."""
         return _SLOT.unpack_from(self.data, HEADER + i * SLOT)
 
     def _set_slot(self, i: int, pos: int, length: int) -> None:
         _SLOT.pack_into(self.data, HEADER + i * SLOT, pos, length)
 
     def free_space(self) -> int:
-        """槽陣列與記錄區之間連續的空白 bytes。"""
+        """The free bytes between the slot array and the records."""
         return self.start - (HEADER + self.n_slots * SLOT)
 
     def holes(self) -> int:
-        """刪除留下、還沒整理的空洞 bytes。"""
+        """The bytes left by deletions and not yet compacted."""
         used = sum(self.slot(i)[1] for i in range(self.n_slots))
         return len(self.data) - self.start - used
 
     def get(self, i: int) -> bytes | None:
-        """第 i 個槽的記錄；空的槽或不存在的槽傳回 None。"""
+        """Slot i's record; None for an empty slot or a slot that does not exist."""
         if not 0 <= i < self.n_slots:
             return None
         pos, length = self.slot(i)
         return bytes(self.data[pos:pos + length]) if length else None
 
     def records(self) -> list[tuple[int, bytes]]:
-        """所有還在的記錄：[(槽號, bytes), ...]，依槽號。"""
+        """Every record still there: [(slot number, bytes), ...], by slot number."""
         return [(i, rec) for i in range(self.n_slots) if (rec := self.get(i)) is not None]
 
     def _place(self, rec: bytes) -> int:
-        """把記錄放進記錄區的最前面，傳回位置；呼叫者負責確認放得下。"""
+        """Put the record just before the records and return its position; the caller has checked that it fits."""
         pos = self.start - len(rec)
         self.data[pos:pos + len(rec)] = rec
         self._set(2, pos)
         return pos
 
-    # ------------------------------------------------- 資料頁：槽號穩定
+    # ------------------------------------------------- data pages: slot numbers stay
     def _empty_slot(self) -> int | None:
-        """第一個空的槽，沒有就是 None。在槽陣列的 bytes 裡找「對齊在槽的開頭」的 4 個 0。"""
+        """The first empty slot, or None. Looks in the slot array for 4 zero bytes aligned with a slot."""
         slots = bytes(self.data[HEADER:HEADER + self.n_slots * SLOT])
         i = slots.find(EMPTY_SLOT)
         while i != -1 and i % SLOT:
@@ -101,16 +117,18 @@ class SlottedPage:
         return None if i == -1 else i // SLOT
 
     def insert(self, rec: bytes) -> int:
-        """插入（演算法 6.2.8）：傳回槽號；優先重用號碼最小的空的槽。
-
-        放不下則拋出 ValueError。"""
+        """Insert a record and return its slot number; reuse the empty slot with the
+        smallest number first. Compacts when the free space is short; raises
+        PageFullError if it still does not fit."""
+        if not rec:
+            raise ValueError("a record has at least 1 byte")
         n = self.n_slots
         empty = self._empty_slot()
         need = len(rec) + (0 if empty is not None else SLOT)
         if self.free_space() < need:
+            if self.free_space() + self.holes() < need:
+                raise PageFullError(f"a record of {len(rec)} bytes does not fit")
             self.compact()
-            if self.free_space() < need:
-                raise ValueError("這一頁放不下")
         pos = self._place(rec)
         if empty is None:
             empty = n
@@ -119,32 +137,28 @@ class SlottedPage:
         return empty
 
     def delete(self, i: int) -> None:
-        """刪除（演算法 6.2.4）：只把第 i 個槽標成空的，記錄成為空洞；其他槽號不變。"""
+        """Delete: only mark slot i empty; its record becomes a hole and no other slot
+        number changes."""
+        if not 0 <= i < self.n_slots:
+            raise IndexError(f"no slot {i} (the page has {self.n_slots})")
         self._set_slot(i, 0, 0)
 
     def compact(self) -> None:
-        """整理（演算法 6.2.6）：依位置由大到小把記錄搬到頁尾排緊，更新槽與記錄區的起點；槽號不變，空的槽保持 (0, 0)。"""
-        live = sorted(((self.slot(i)[0], i) for i in range(self.n_slots) if self.slot(i)[1]),
-                      reverse=True)                  # 從最靠頁尾的記錄開始搬
-        end = len(self.data)
-        for pos, i in live:
-            length = self.slot(i)[1]
-            rec = bytes(self.data[pos:pos + length])
-            end -= length
-            self.data[end:end + length] = rec        # 往頁尾移，不會蓋到還沒搬的記錄
-            self._set_slot(i, end, length)
-        self._set(2, end)
+        """Compaction: move the records, by decreasing position, to the end of the page with no gaps, and
+        update their slots and the start of the records; slot numbers stay, and empty slots stay (0, 0)."""
+        # Exercise U06-A: compact, the compaction of a slotted page (see this chapter's exercise set)
+        raise NotImplementedError("exercise U06-A: compact, the compaction of a slotted page")
 
     def put(self, i: int, rec: bytes | None) -> None:
-        """放回（第 9 章的演算法 9.4.7）：把第 i 槽直接設成 rec（None 表示清空）；槽數不夠就補上空的槽。
+        """Put back (Chapter 9's recovery): set slot i to rec (None empties it), adding empty slots if needed.
 
-        第 9 章的復原用：重做 insert、撤銷 delete 時，記錄必須回到日誌記下的那一個槽。
-        整理之後仍放不下時，先去掉槽陣列末端、在第 i 個之後的空的槽：撤銷一筆刪除之前，
-        同一個交易之後的插入可能加長了槽陣列，那些插入撤銷之後，留下的空的槽佔著空間
-        （放得下的條件是命題 9.4.8；撤銷時一定放得下是引理 9.4.15 的 (2)）。"""
+        Redoing an insert or undoing a delete must bring the record back to the slot that the log names.
+        When it does not fit after compaction, the empty slots at the end of the slot array after slot i are
+        dropped first: an insert later in the same transaction may have lengthened the slot array, and once
+        that insert is undone its empty slot takes space (Chapter 9 shows that an undo always fits)."""
         n = self.n_slots
         if i < n:
-            self._set_slot(i, 0, 0)                  # 原來的記錄先成為空洞
+            self._set_slot(i, 0, 0)                  # the old record becomes a hole first
         if rec is None:
             return
         need = len(rec) + max(0, i + 1 - n) * SLOT
@@ -152,53 +166,57 @@ class SlottedPage:
             self.compact()
             if self.free_space() < need:
                 keep = max([i + 1] + [k + 1 for k in range(n) if self.slot(k)[1]])
-                if keep < n:                         # 末端的空的槽不是任何一列的 RID
+                if keep < n:                         # an empty slot at the end is no row's address
                     self._set(1, keep)
                     n = keep
                     need = len(rec)
                 if self.free_space() < need:
-                    raise ValueError("這一頁放不下")
-        for k in range(n, i + 1):                    # 補上空的槽
+                    raise PageFullError(f"a record of {len(rec)} bytes does not fit")
+        for k in range(n, i + 1):                    # add empty slots
             self._set_slot(k, 0, 0)
         self._set(1, max(n, i + 1))
         self._set_slot(i, self._place(rec), len(rec))
 
-    # ------------------------------------------------- 索引頁：槽依鍵排序
+    # ------------------------------------------------- index pages: slots in key order
     def insert_at(self, i: int, rec: bytes) -> None:
-        """InsertAt（演算法 6.2.12）：在第 i 個位置插入記錄，第 i 個以後的槽往後移一格。
+        """Insert the record at position i of the slot array; the slots from i on
+        move one place back.
 
-        放不下則拋出 ValueError。"""
+        Raises PageFullError if it does not fit even after compaction."""
+        if not rec:
+            raise ValueError("a record has at least 1 byte")
         if self.free_space() < len(rec) + SLOT:
+            if self.free_space() + self.holes() < len(rec) + SLOT:
+                raise PageFullError(f"a record of {len(rec)} bytes does not fit")
             self.compact()
-            if self.free_space() < len(rec) + SLOT:
-                raise ValueError("這一頁放不下")
         n = self.n_slots
         a, b = HEADER + i * SLOT, HEADER + n * SLOT
-        self.data[a + SLOT:b + SLOT] = self.data[a:b]  # 槽陣列往後移一格
+        self.data[a + SLOT:b + SLOT] = self.data[a:b]  # move the slots back by one
         pos = self._place(rec)
         self._set(1, n + 1)
         self._set_slot(i, pos, len(rec))
 
     def remove_at(self, i: int) -> None:
-        """RemoveAt（演算法 6.2.12）：移除第 i 個槽，後面的槽往前移一格；記錄成為空洞。"""
+        """Remove slot i; the slots after it move one place forward, and its record
+        becomes a hole."""
         n = self.n_slots
         a, b = HEADER + (i + 1) * SLOT, HEADER + n * SLOT
         self.data[a - SLOT:b - SLOT] = self.data[a:b]
         self._set(1, n - 1)
 
     def clear(self) -> None:
-        """清空所有槽與記錄；kind、next、lsn 保留（B+ tree 分裂時重寫一頁用）。"""
+        """Empty every slot and record, keeping kind, next and lsn (a B+ tree split rewrites a page this way)."""
         self._set(1, 0)
         self._set(2, len(self.data))
 
     def fits(self, rec: bytes) -> bool:
-        """演算法 6.3.2 第 1 行的條件：可用空間加上空洞，是否放得下這筆記錄與一個新槽。"""
+        """Whether the free space and the holes hold this record and a new slot (the heap file's placement)."""
         need, free = len(rec) + SLOT, self.free_space()
         return free >= need or free + self.holes() >= need
 
 
 def picture(page: SlottedPage, width: int = 64) -> str:
-    """把一頁畫成字元圖：H 標頭、s 槽、. 空白、x 空洞、數字是第幾槽的記錄。"""
+    """Draw a page as characters: H header, s slots, . free, x holes, a digit for the record of that slot."""
     n, start = page.n_slots, page.start
     cells = ["."] * len(page.data)
     cells[:HEADER] = "H" * HEADER

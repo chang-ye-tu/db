@@ -1,14 +1,17 @@
-"""運算子：查詢計畫的每個節點都是一個 iterator，一次交出一列（Volcano 模型）。
+"""Operators: each node of a query plan is an iterator that hands over one row at a time (the Volcano model).
 
-第 8 章的定義 8.3.1 說明 iterator 模型：上層向下層要一列，下層才去拿它需要的列；所以 Limit 拿夠了，
-下層就不再讀。每個運算子都是 Op 的子類別：
+Chapter 8 explains the iterator model: an operator asks the one below it for a row, and only then does that
+one fetch the rows it needs; so once Limit has enough rows, nothing below it reads any more. Each operator is a
+subclass of Op:
 
-    columns     輸出的每一欄是什麼：[(FROM 的第幾張表, 第幾欄)] 或彙總之後的運算式
-    __iter__    依序交出輸出的列（tuple）
-    describe()  一行說明，EXPLAIN 用
-    children()  下層的運算子
+    columns     what each output column is: (item of FROM, column), or an expression after aggregation
+    __iter__    hands over the output rows (tuples) in order; each traversal starts again from the beginning
+    describe()  one line for EXPLAIN
+    children()  the operators below
 
-rows_out 記錄這個運算子一共交出了幾列，loops 記錄它被從頭讀了幾次（EXPLAIN ANALYZE 用）。
+rows_out counts the rows the operator has handed over in all, and loops the times it was traversed from the
+beginning (for EXPLAIN ANALYZE). Inputs: the planner builds the operators; they read the tables through the
+buffer pool (Chapter 6) and the indexes (Chapter 7), and evaluate the functions that expr.compile_expr made.
 """
 
 import heapq
@@ -35,16 +38,16 @@ class Op:
     def explain(self, analyze: bool = False, depth: int = 0) -> list[str]:
         line = "  " * depth + self.describe()
         if analyze:
-            line += f"  （交出 {self.rows_out} 列" + (f"，讀了 {self.loops} 次）" if self.loops > 1 else "）")
+            line += f"  (rows={self.rows_out}" + (f", loops={self.loops})" if self.loops > 1 else ")")
         lines = [line]
         for child in self.children():
             lines += child.explain(analyze, depth + 1)
         return lines
 
 
-# ---------------------------------------------------------------- 掃描
+# ---------------------------------------------------------------- scans
 class SeqScan(Op):
-    """全表掃描：依序讀 heap file 的每一頁。"""
+    """A sequential scan: the pages of the heap file in order, each released once its rows are taken."""
 
     def __init__(self, rel_no: int, rel):
         self.rel_no, self.rel = rel_no, rel
@@ -63,9 +66,11 @@ class SeqScan(Op):
 
 
 class IndexScan(Op):
-    """索引掃描：在 B+ tree 找出鍵在範圍內的項目，再依 RID 到 heap 讀那一列。
+    """An index scan: the entries of the B+ tree whose keys lie in the range, each row then fetched from the heap
+    by its RID.
 
-    only=True 時是 index-only scan：要用的欄都在索引鍵裡，不必讀 heap（其餘的欄是 None）。"""
+    With only=True it is an index-only scan: the columns the query uses are all in the key, so the heap is not
+    read (the other columns are None)."""
 
     def __init__(self, rel_no: int, rel, index, lo=None, hi=None, lo_inc=True, hi_inc=True,
                  text: str = "", only: bool = False):
@@ -99,7 +104,7 @@ class IndexScan(Op):
 
 
 class OneRow(Op):
-    """沒有 FROM 的 SELECT：一列、沒有欄。"""
+    """The input of a SELECT without FROM: one row with no columns."""
     columns = []
 
     def rows(self):
@@ -109,7 +114,7 @@ class OneRow(Op):
         return "OneRow"
 
 
-# ---------------------------------------------------------------- 逐列處理
+# ---------------------------------------------------------------- row by row
 class Filter(Op):
     def __init__(self, child: Op, pred, text: str):
         self.child, self.pred, self.text, self.columns = child, pred, text, child.columns
@@ -151,7 +156,7 @@ class Limit(Op):
                 continue
             yield row
             if self.n is not None and i + 1 - self.offset >= self.n:
-                return                               # 拿夠了就不再向下要
+                return                   # enough rows: ask the input for no more
 
     def children(self):
         return [self.child]
@@ -180,7 +185,8 @@ class Distinct(Op):
 
 # ---------------------------------------------------------------- join
 class NestedLoopJoin(Op):
-    """外層的每一列，都把內層從頭讀一遍。kind 是 'INNER' 或 'LEFT'。"""
+    """For each row of the outer (left) input, the inner (right) input is read again from the beginning.
+    kind is 'INNER' or 'LEFT'."""
 
     def __init__(self, left: Op, right: Op, pred, text: str, kind: str = "INNER"):
         self.left, self.right, self.pred, self.text, self.kind = left, right, pred, text, kind
@@ -206,7 +212,8 @@ class NestedLoopJoin(Op):
 
 
 class IndexNestedLoopJoin(Op):
-    """外層的每一列算出鍵，到內層表的索引找相等的項目（內層不必整張讀）。"""
+    """For each row of the outer input, its key is looked up in an index of the inner table, so the inner table
+    is not read whole."""
 
     def __init__(self, left: Op, rel_no: int, rel, index, key_fns: list, residual, text: str, kind: str = "INNER"):
         self.left, self.rel_no, self.rel, self.index = left, rel_no, rel, index
@@ -218,7 +225,7 @@ class IndexNestedLoopJoin(Op):
         for l in self.left:
             key = tuple(f(l) for f in self.key_fns)
             matched = False
-            if None not in key:                      # NULL 的鍵永遠對不上
+            if None not in key:                      # a NULL key never matches
                 for rid in self.index.tree.search(key):
                     row = l + heap.get(rid)
                     if self.residual is None or truth(self.residual(row)) == 1:
@@ -236,22 +243,24 @@ class IndexNestedLoopJoin(Op):
 
 
 class HashJoin(Op):
-    """等值 join：先把右邊讀一次建成雜湊表（build），再讀左邊一次去查（probe）。"""
+    """An equijoin: the right input is read once into a hash table (build), then
+    the left input is read once, each row looking up its key (probe)."""
 
-    def __init__(self, left: Op, right: Op, left_keys: list, right_keys: list, residual, text: str,
-                 kind: str = "INNER"):
-        self.left, self.right, self.left_keys, self.right_keys = left, right, left_keys, right_keys
+    def __init__(self, left: Op, right: Op, left_keys: list, right_keys: list,
+                 residual, text: str, kind: str = "INNER"):
+        self.left, self.right = left, right
+        self.left_keys, self.right_keys = left_keys, right_keys
         self.residual, self.text, self.kind = residual, text, kind
         self.columns = left.columns + right.columns
 
     def rows(self):
         table = {}
-        for r in self.right:                         # build：右邊讀一次
+        for r in self.right:                 # build: read the right input once
             key = tuple(f(r) for f in self.right_keys)
-            if None not in key:                      # NULL 的鍵不放進去，永遠對不上
+            if None not in key:              # a NULL key never matches: left out
                 table.setdefault(key, []).append(r)
         pad = (None,) * len(self.right.columns)
-        for l in self.left:                          # probe：左邊讀一次
+        for l in self.left:                  # probe: read the left input once
             key = tuple(f(l) for f in self.left_keys)
             matched = False
             for r in table.get(key, []) if None not in key else []:
@@ -268,9 +277,10 @@ class HashJoin(Op):
         return ("LeftHashJoin" if self.kind == "LEFT" else "HashJoin") + f" ON {self.text}"
 
 
-# ---------------------------------------------------------------- 彙總與排序
+# ---------------------------------------------------------------- aggregation and sorting
 class HashAggregate(Op):
-    """以雜湊表分組；每一組為每個彙總函數保留一個累積狀態。輸出：分組鍵, 彙總結果。"""
+    """Grouping by a hash table: each group keeps one state per aggregate. Output: the grouping key, then the
+    aggregates' results. NULL keys form one group."""
 
     def __init__(self, child: Op, key_fns: list, aggs: list, arg_fns: list, columns: list, text: str):
         self.child, self.key_fns, self.aggs, self.arg_fns = child, key_fns, aggs, arg_fns
@@ -288,7 +298,7 @@ class HashAggregate(Op):
                 state = groups[key] = self._state()
             for acc, f in zip(state, self.arg_fns):
                 acc.add(None if f is None else f(row))
-        if not groups and not self.key_fns:          # 沒有 GROUP BY：空表也要輸出一列
+        if not groups and not self.key_fns:          # no GROUP BY: an empty input still gives one row
             groups[()] = self._state()
         for key, state in groups.items():
             yield key + tuple(acc.result() for acc in state)
@@ -301,7 +311,8 @@ class HashAggregate(Op):
 
 
 class Sort(Op):
-    """排序（blocking：讀完下層才交出第一列）。資料超過 memory_pages 頁時用外部合併排序（第 7 章的命題 7.6.6）。"""
+    """Sorting, which blocks: it reads all of its input before handing over the first row. Input larger than
+    memory_pages pages is sorted by external merge sort (Chapter 7)."""
 
     def __init__(self, child: Op, key_fns: list, descending: list, text: str, memory_pages: int, page_size: int):
         self.child, self.key_fns, self.descending, self.text = child, key_fns, descending, text
@@ -324,14 +335,15 @@ class Sort(Op):
 
 
 class TopN(Sort):
-    """ORDER BY ... LIMIT n：只保留目前最小的 n 列（heap），不必把全部排好（PostgreSQL 的 top-N heapsort）。"""
+    """ORDER BY ... LIMIT n: only the n smallest rows so far are kept, in a heap, instead of sorting them all
+    (PostgreSQL's top-N heapsort)."""
 
     def __init__(self, child: Op, key_fns: list, descending: list, text: str, n: int):
         super().__init__(child, key_fns, descending, text, 0, 0)
         self.n = n
 
     def rows(self):
-        yield from heapq.nsmallest(self.n, self.child, key=self.key)   # 相同的鍵保持原來的順序
+        yield from heapq.nsmallest(self.n, self.child, key=self.key)   # equal keys keep their order
 
     def describe(self):
         return f"TopN {self.n} BY {self.text}"

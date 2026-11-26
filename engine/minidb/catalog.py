@@ -1,14 +1,18 @@
-"""系統目錄（catalog）：記下有哪些表與索引、它們的欄，以及資料從哪一頁開始。
+"""The catalog: which tables and indexes exist, their columns, and the page where each one's data begins.
 
-仿照 SQLite 的 sqlite_schema，目錄本身也是一張表 minidb_schema，存在從第 0 頁開始的 heap file，
-可以用 SELECT * FROM minidb_schema 查看。每一列是一張表或一個索引：
+Like SQLite's sqlite_schema, the catalog is itself a table, minidb_schema, kept in the heap file that begins
+at page 0, so SELECT * FROM minidb_schema shows it. Each row is a table or an index:
 
-    type      'table' 或 'index'
-    name      名稱
-    tbl_name  索引所屬的表；表的這一欄是它自己
-    rootpage  表：heap file 的第一頁；索引：B+ tree 的根（建立之後不變）
-    sql       建立它的 CREATE 敘述（給人看）
-    info      欄與約束（JSON，給引擎用）
+    type      'table' or 'index'
+    name      its name
+    tbl_name  for an index, its table; for a table, the table itself
+    rootpage  a table: the first page of its heap file; an index: the root of its B+ tree (fixed once made)
+    sql       the CREATE statement that made it (for people to read)
+    info      the columns and constraints (JSON, for the engine)
+
+Inputs: the names, columns and constraints that Database passes from a CREATE or DROP statement the binder has
+checked. Names of tables and indexes are strings that share one namespace and are compared without regard to
+case; a name not found, or used twice, raises BindError.
 """
 
 import json
@@ -33,7 +37,7 @@ class TableInfo:
     primary_key: list = field(default_factory=list)
     sql: str = ""
     heap: HeapFile | None = field(default=None, repr=False)
-    rid: tuple | None = field(default=None, repr=False)     # 在 minidb_schema 裡的 RID
+    rid: tuple | None = field(default=None, repr=False)     # its RID in minidb_schema
 
 
 @dataclass(eq=False)
@@ -44,24 +48,24 @@ class IndexInfo:
     unique: bool
     root: int
     sql: str = ""
-    positions: list = field(default_factory=list)          # 索引欄在表裡是第幾欄
+    positions: list = field(default_factory=list)          # the positions of the key's columns in the table
     tree: BPlusTree | None = field(default=None, repr=False)
     rid: tuple | None = field(default=None, repr=False)
 
     def key_of(self, row: tuple) -> tuple:
-        """一列的索引鍵。"""
+        """The key of a row in this index."""
         return tuple(row[p] for p in self.positions)
 
 
 def key_schema(schema: Schema, positions: list) -> Schema:
-    """索引鍵的 Schema：表的第 positions 欄（鍵不收 NULL，所以不必記 NOT NULL）。"""
+    """The Schema of an index key: the table's columns at positions (keys hold no NULL, so NOT NULL is not kept)."""
     return Schema([Column(schema.columns[p].name, schema.columns[p].type) for p in positions])
 
 
 class Catalog:
     def __init__(self, pool, wal=None):
         self.pool, self.wal = pool, wal
-        if pool.pager.n_pages == 0:                  # 新的資料庫：第 0 頁是目錄的第一頁
+        if pool.pager.n_pages == 0:                  # a new database: page 0 is the catalog's first page
             assert HeapFile.create(pool) == 0
         self.heap = HeapFile(pool, 0, SCHEMA_SCHEMA, SCHEMA_TABLE)
         self.tables: dict[str, TableInfo] = {}
@@ -69,7 +73,7 @@ class Catalog:
         self.load()
 
     def load(self) -> None:
-        """讀 minidb_schema，重建記憶體裡的目錄。"""
+        """Read minidb_schema and rebuild the catalog in memory."""
         self.tables.clear()
         self.indexes.clear()
         self.tables[SCHEMA_TABLE] = TableInfo(SCHEMA_TABLE, SCHEMA_SCHEMA, 0, heap=self.heap)
@@ -91,17 +95,17 @@ class Catalog:
         ix.tree = BPlusTree(self.pool, ix.root, key_schema(t.schema, ix.positions))
         self.indexes[ix.name.lower()] = ix
 
-    # ------------------------------------------------------------- 查詢
+    # ------------------------------------------------------------- lookups
     def table(self, name: str) -> TableInfo:
         t = self.tables.get(name.lower())
         if t is None:
-            raise BindError(f"沒有表 {name}")
+            raise BindError(f"no table {name}")
         return t
 
     def index(self, name: str) -> IndexInfo:
         ix = self.indexes.get(name.lower())
         if ix is None:
-            raise BindError(f"沒有索引 {name}")
+            raise BindError(f"no index {name}")
         return ix
 
     def indexes_on(self, table: str) -> list[IndexInfo]:
@@ -110,10 +114,10 @@ class Catalog:
     def exists(self, name: str) -> bool:
         return name.lower() in self.tables or name.lower() in self.indexes
 
-    # ------------------------------------------------------------- 修改（DDL）
+    # ------------------------------------------------------------- changes (DDL)
     def add_table(self, name: str, schema: Schema, primary_key: list, sql: str) -> TableInfo:
         if self.exists(name):
-            raise BindError(f"名稱 {name} 已經用過了")
+            raise BindError(f"the name {name} is already in use")
         first = HeapFile.create(self.pool)
         info = json.dumps({"columns": schema.to_list(), "primary_key": primary_key}, ensure_ascii=False)
         rid = self.heap.insert(("table", name, name, first, sql, info))
@@ -124,7 +128,7 @@ class Catalog:
 
     def add_index(self, name: str, table: str, columns: list, unique: bool, sql: str, root: int) -> IndexInfo:
         if self.exists(name):
-            raise BindError(f"名稱 {name} 已經用過了")
+            raise BindError(f"the name {name} is already in use")
         t = self.table(table)
         info = json.dumps({"columns": columns, "unique": unique}, ensure_ascii=False)
         rid = self.heap.insert(("index", name, t.name, root, sql, info))
@@ -135,10 +139,10 @@ class Catalog:
     def drop_table(self, name: str) -> None:
         t = self.table(name)
         if t.name == SCHEMA_TABLE:
-            raise BindError("不能刪除系統目錄")
+            raise BindError("the catalog cannot be dropped")
         for ix in self.indexes_on(t.name):
             self.drop_index(ix.name)
-        self.heap.delete(t.rid)                      # 資料頁不回收：檔案不會變小（第 6 章的命題 6.3.7）
+        self.heap.delete(t.rid)                      # the data pages are not reused: the file does not shrink (Chapter 6)
         del self.tables[t.name.lower()]
 
     def drop_index(self, name: str) -> None:
