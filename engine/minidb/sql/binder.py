@@ -85,28 +85,8 @@ class Scope:
         """Col(table, column) -> ColRef(item, column). Without a table name, exactly
         one item in sight may have a column of that name. Names are compared without
         regard to case."""
-        if col.table is not None and not any(r.alias.lower() == col.table.lower()
-                                             for r in self.rels):
-            raise BindError(f"no table or alias {col.table}")
-        found = []
-        for i, r in enumerate(self.rels):
-            if col.table is not None and r.alias.lower() != col.table.lower():
-                continue
-            names = [n.lower() for n in r.table.schema.names]
-            if col.name.lower() in names:
-                j = names.index(col.name.lower())
-                label = (f"{r.alias}.{r.table.schema.names[j]}" if len(self.rels) > 1
-                         else r.table.schema.names[j])
-                found.append(ColRef(i, j, label))
-        if not found:
-            hint = (" (double quotes make a name; a string takes single quotes)"
-                    if col.quoted else "")
-            raise BindError(f"no column {sql(col)}{hint}")
-        if len(found) > 1:
-            raise BindError(f"the column {col.name} is ambiguous: "
-                            f"{', '.join(r.label for r in found)} all have it; "
-                            f"write table.{col.name}")
-        return found[0]
+        # Exercise U08-C: Scope.resolve, name resolution (see this chapter's exercise set)
+        raise NotImplementedError("exercise U08-C: Scope.resolve, name resolution")
 
 
 def bind_expr(e, scope: Scope, allow_aggregates: bool = False):
@@ -149,13 +129,8 @@ def bind_expr(e, scope: Scope, allow_aggregates: bool = False):
 def check_grouped(e, group_by: list) -> None:
     """With grouping: every column of e outside an aggregate must lie inside some
     grouping expression."""
-    if e in group_by or is_aggregate(e):
-        return
-    if isinstance(e, ColRef):
-        raise BindError(f"the column {e.label} must appear in GROUP BY "
-                        "or be used in an aggregate")
-    for part in children(e):
-        check_grouped(part, group_by)
+    # Exercise U08-D: check_grouped, the GROUP BY check (see this chapter's exercise set)
+    raise NotImplementedError("exercise U08-D: check_grouped, the GROUP BY check")
 
 
 def bind_select(sel: Select, catalog: Catalog) -> Query:

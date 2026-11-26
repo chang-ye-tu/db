@@ -322,25 +322,8 @@ class AstBuilder(SQLiteParserVisitor):
         return Item(self.visit(ctx.expr()), alias)
 
     def visitJoin_clause(self, ctx):     # t (join_operator t join_constraint?)*
-        tree, kind = None, None
-        for ch in ctx.children:
-            if isinstance(ch, P.Table_or_subqueryContext):
-                t = self.visit(ch)
-                tree = t if tree is None else Join(kind, tree, t)
-            elif isinstance(ch, P.Join_operatorContext):
-                words = [c.getText().upper() for c in ch.children]
-                if {"NATURAL", "RIGHT", "FULL"} & set(words):
-                    raise NotSupported(f"{' '.join(words)} is not supported")
-                kind = ("CROSS" if words == [","] or "CROSS" in words
-                        else "LEFT" if "LEFT" in words else "INNER")
-            elif isinstance(ch, P.Join_constraintContext):
-                if ch.ON_():
-                    tree.on = self.visit(ch.expr())
-                else:  # USING (a, b) -> left.a = right.a AND left.b = right.b
-                    cols = [unquote(c.getText()) for c in ch.column_name()]
-                    lt, rt = _rightmost_name(tree.left), _rightmost_name(tree.right)
-                    tree.on = fold_and([BinOp("=", Col(lt, c), Col(rt, c)) for c in cols])
-        return tree
+        # Exercise U08-B: visitJoin_clause of the Visitor (see this chapter's exercise set)
+        raise NotImplementedError("exercise U08-B: visitJoin_clause of the Visitor")
 
     def visitTable_or_subquery(self, ctx):
         if ctx.table_name() is None:
