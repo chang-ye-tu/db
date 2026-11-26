@@ -204,18 +204,8 @@ class BPlusTree:
         lo and hi are prefixes of keys (tuples); None leaves that side unbounded. For
         instance, with the key (room_id, start_at), range((3,), (3,)) gives every entry
         with room_id = 3, and range((3, t), (3,)) those that also have start_at >= t."""
-        first = (lo, LOW_RID) if lo is not None else None
-        no = self.find_leaf(first) if first is not None else self._leftmost_leaf()
-        while no != NONE:
-            with self._visit(no) as leaf:
-                recs, no = self._records_from(leaf, first), leaf.next
-            first = None                 # later leaves are read from their start
-            for rec in recs:
-                key, rid = self._leaf_entry(rec)
-                if _after_hi(key, hi, hi_inclusive):
-                    return               # the chain is sorted: all later keys are larger
-                if not _before_lo(key, lo, lo_inclusive):
-                    yield key, rid
+        # Exercise U07-A: range, a range query along the leaf chain (see this chapter's exercise set)
+        raise NotImplementedError("exercise U07-A: range, a range query along the leaf chain")
 
     def search(self, key: tuple) -> list:
         """The RIDs of all the entries whose key starts with key (equals it, for a whole key)."""
@@ -283,16 +273,8 @@ class BPlusTree:
         recs = [leaf.get(k) for k in range(leaf.n_slots)]
         recs.insert(i, rec)
         m = _split_point(recs, 1, len(recs) - 1)
-        f = self.pool.new_page(LEAF)
-        right = SlottedPage(f.data)
-        right.next, leaf.next = leaf.next, f.page_no  # chain: leaf -> right -> old next
-        leaf.clear()
-        for k, r in enumerate(recs[:m]):
-            leaf.insert_at(k, r)
-        for k, r in enumerate(recs[m:]):
-            right.insert_at(k, r)
-        self.pool.unpin(f.page_no, dirty=True)
-        return self._separator(recs[m - 1], recs[m]), f.page_no
+        # Exercise U07-B: _split_leaf, splitting a leaf (see this chapter's exercise set)
+        raise NotImplementedError("exercise U07-B: _split_leaf, splitting a leaf")
 
     def _split_inner(self, node: SlottedPage, i: int, rec: bytes):
         """An inner split (Insert): the middle separator moves up to the level above, and

@@ -146,8 +146,16 @@ class SlottedPage:
     def compact(self) -> None:
         """Compaction: move the records, by decreasing position, to the end of the page with no gaps, and
         update their slots and the start of the records; slot numbers stay, and empty slots stay (0, 0)."""
-        # Exercise U06-A: compact, the compaction of a slotted page (see this chapter's exercise set)
-        raise NotImplementedError("exercise U06-A: compact, the compaction of a slotted page")
+        live = sorted(((self.slot(i)[0], i) for i in range(self.n_slots) if self.slot(i)[1]),
+                      reverse=True)                  # start with the record nearest the end
+        end = len(self.data)
+        for pos, i in live:
+            length = self.slot(i)[1]
+            rec = bytes(self.data[pos:pos + length])
+            end -= length
+            self.data[end:end + length] = rec        # no unmoved record is overwritten
+            self._set_slot(i, end, length)
+        self._set(2, end)
 
     def put(self, i: int, rec: bytes | None) -> None:
         """Put back (Chapter 9's recovery): set slot i to rec (None empties it), adding empty slots if needed.
