@@ -48,33 +48,12 @@ def compensate(wal, heap, rec: dict, txn: int) -> dict:
 
 def redo(records: list, heap_of) -> set:
     """Redo (the first loop of recovery): redo each change after the last checkpoint; return the set of losers."""
-    start, losers = 0, set()
-    for i, r in enumerate(records):
-        if r["type"] == "checkpoint":
-            start, losers = i + 1, set(r["active"])
-    for r in records[start:]:
-        if r["type"] == "begin":
-            losers.add(r["txn"])
-        elif r["type"] in ("commit", "abort"):
-            losers.discard(r["txn"])
-        elif r["type"] in UPDATES:
-            heap_of(r["table"]).apply(r)
-    return losers
+    # Exercise U09-C: redo (see this chapter's exercise set)
+    raise NotImplementedError("exercise U09-C: redo")
 
 
 def undo(records: list, losers: set, heap_of, wal) -> list:
     """Undo (the second loop of recovery): from the end backward, undo the losers' changes, a CLR for each, and
     write abort at each loser's begin. Returns the CLRs written."""
-    done = {r["undoes"] for r in records if "undoes" in r}
-    clrs, losers = [], set(losers)
-    for r in reversed(records):
-        if not losers:
-            break
-        if r["txn"] not in losers:
-            continue
-        if r["type"] in ("insert", "delete") and "undoes" not in r and r["lsn"] not in done:
-            clrs.append(compensate(wal, heap_of(r["table"]), r, r["txn"]))
-        elif r["type"] == "begin":
-            wal.append(r["txn"], "abort")
-            losers.discard(r["txn"])
-    return clrs
+    # Exercise U09-D: undo (see this chapter's exercise set)
+    raise NotImplementedError("exercise U09-D: undo")
