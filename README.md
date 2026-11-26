@@ -25,8 +25,6 @@
 | 附錄 D　形式語言 | [PDF](pdf/p4-text.pdf) | | |
 | 附錄 F　合成資料 | [PDF](pdf/p6-text.pdf) | | |
 
-本學期上課用的 notebook 仍在 [`notebooks/`](notebooks/)，見下方授課時程（章次與授課時程的 U01–U09 不一一對應）。
-
 ## 參考書
 
 - Beazley, D.
@@ -37,17 +35,19 @@
 
 ## 授課時程
 
-| 上課時間 | 課程進度 | Colab |
-|----------|----------|-------|
-| 09/10 | [U01 Python、資料處理與資料管理入門](notebooks/unit01.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit01.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 09/17 | [U02 SQL（一）：資料表、查詢與資料異動](notebooks/unit02.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit02.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 09/24 | [U03 SQL（二）：多表查詢、分組與報表](notebooks/unit03.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit03.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 10/01 | [U04 從需求到可驗證的資料庫設計](notebooks/unit04.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit04.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 10/08 | [U05 從資料庫到可以展示的應用](notebooks/unit05.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit05.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 10/15 | [U06 資料異動、競爭控制與儲存頁](notebooks/unit06.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit06.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 10/22 | [U07 索引結構與工作負載效能](notebooks/unit07.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit07.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 10/29 | [U08 查詢處理與最佳化：打造迷你 SQL 引擎](notebooks/unit08.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit08.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
-| 11/05 | [U09 交易、隔離、復原與備份驗收](notebooks/unit09.ipynb) | <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/unit09.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a> |
+各週的講義在學期中改寫成上面的教科書；章次與各週的 U01–U09 不一一對應，下表列出每週的主題與教科書中對應的章（各節見 [syllabus](syllabus.md)）。
+
+| 上課時間 | 課程進度 | 教科書 |
+|----------|----------|--------|
+| 09/10 | U01 Python、資料處理與資料管理入門 | [第 1 章](pdf/u01-text.pdf)、[附錄 A](pdf/p1-text.pdf) |
+| 09/17 | U02 SQL（一）：資料表、查詢與資料異動 | [第 2 章](pdf/u02-text.pdf) |
+| 09/24 | U03 SQL（二）：多表查詢、分組與報表 | [第 2 章](pdf/u02-text.pdf)、[第 3 章](pdf/u03-text.pdf) |
+| 10/01 | U04 從需求到可驗證的資料庫設計 | [第 4 章](pdf/u04-text.pdf) |
+| 10/08 | U05 從資料庫到可以展示的應用 | [第 5 章](pdf/u05-text.pdf)、[附錄 F](pdf/p6-text.pdf) |
+| 10/15 | U06 資料異動、競爭控制與儲存頁 | [第 4 章](pdf/u04-text.pdf)、[第 5 章](pdf/u05-text.pdf)、[第 6 章](pdf/u06-text.pdf)、[第 9 章](pdf/u09-text.pdf)、[附錄 C](pdf/p3-text.pdf) |
+| 10/22 | U07 索引結構與工作負載效能 | [第 5 章](pdf/u05-text.pdf)、[第 7 章](pdf/u07-text.pdf)、[附錄 B](pdf/p2-text.pdf) |
+| 10/29 | U08 查詢處理與最佳化：打造迷你 SQL 引擎 | [第 8 章](pdf/u08-text.pdf)、[附錄 D](pdf/p4-text.pdf) |
+| 11/05 | U09 交易、隔離、復原與備份驗收 | [第 5 章](pdf/u05-text.pdf)、[第 9 章](pdf/u09-text.pdf) |
 | 11/12 | 專題報告 I   | |
 | 11/19 | 專題報告 II  | |
 | 11/26 | 專題報告 III | |
@@ -55,8 +55,6 @@
 | 12/10 | 專題報告 V   | |
 | 12/17 | 專題報告 VI  | |
 | 12/24 | 專題報告 VII | |
-
-自學補充：[extra 現代資料庫速覽（NoSQL・LSM・列式・向量・Text-to-SQL）](notebooks/extra_modern.ipynb) <a href="https://colab.research.google.com/github/chang-ye-tu/db/blob/master/notebooks/extra_modern.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a>
 
 ## 評分標準
 

@@ -4,12 +4,6 @@ private/
 # 建置鷹架（本機工具，不進公開 repo）
 _build/
 
-# 稽核往返（含教師題庫與解答細節，不進公開 repo）
-audits/
-tools/
-archive/
-docs/
-
 # notebook 執行殘留
 *.db
 *.db-journal
