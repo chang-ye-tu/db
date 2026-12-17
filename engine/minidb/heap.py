@@ -13,7 +13,8 @@ apply writes one log record's effect straight onto the pages; redo and undo both
 
 Inputs: rows that the schema's check accepts (else its ValueError or TypeError) and whose record, with a
 slot, fits an empty page (else PageFullError, before anything is written); RIDs of this heap file. delete
-of a RID whose slot is empty raises KeyError. One thread at a time (Chapter 9 adds the locks).
+of a RID whose slot is empty raises KeyError. One thread at a time (Chapter 9 adds the locks), and one
+HeapFile object for each heap file, as the catalog keeps: each object caches the number of its last page.
 """
 
 from .buffer import BufferPool

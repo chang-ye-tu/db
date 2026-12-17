@@ -12,7 +12,7 @@ Its result, a Query, lists the parts of the SELECT block in the order of their m
 plan.
 
 Where the binder is stricter than SQLite, as PostgreSQL is (each raises BindError):
-  * the k-th ON of FROM sees only the first k items, as in the standard; SQLite's sees all of them;
+  * the ON of item k of FROM sees only the first k items; SQLite's ON of an inner join sees them all;
   * WHERE and HAVING see the input columns only, not the aliases of SELECT, which SQLite's see;
   * a name in double quotes is always a name; SQLite takes an unknown one as a string;
   * the grouping check above, and SELECT DISTINCT orders only by expressions of its select list.
@@ -20,9 +20,10 @@ USING (a) is read as ON left.a = right.a, so unlike SQLite and the standard, * l
 tables, and a without a table name is ambiguous.
 
 Inputs: an AST from parser.py, which has already refused with NotSupported what lies outside the engine's
-subset of SQL, and the catalog of the database the statement runs on. Names of tables, aliases and columns are
-compared without regard to case. A name not found or found twice, and a use the checks above refuse, raise
-BindError; a join in parentheses in FROM, which the grammar accepts, raises NotSupported.
+subset of SQL (except functions, which expr.py checks), and the catalog of the database the statement runs
+on. Names of tables, aliases and columns are compared without regard to case. A name not found or found
+twice, and a use the checks above refuse, raise BindError; a join in parentheses in FROM, which the grammar
+accepts, raises NotSupported.
 """
 
 from dataclasses import dataclass, replace

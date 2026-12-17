@@ -5,8 +5,8 @@
     rows = db.execute("SELECT ... WHERE id = ?", (3,)).fetchall()
     con = db.connect()                    # another connection (Chapter 9: one for each of two threads)
 
-Each statement is parsed (the same text only once), bound, planned and run. Without BEGIN, each statement is a
-transaction of its own (autocommit).
+Each statement is parsed (unless its text is in the parse cache), bound, planned and run. Without BEGIN, each
+statement is a transaction of its own (autocommit).
 
 Inputs of the SQL interface (Chapter 8): the SQL of sql/parser.py, with the values of sql/expr.py.
   * execute runs one statement; executescript one or more, without parameters; executemany one INSERT, UPDATE
@@ -19,7 +19,10 @@ Inputs of the SQL interface (Chapter 8): the SQL of sql/parser.py, with the valu
     and a REAL column an INTEGER. A value that does not fit raises ValueError (NOT NULL, ranges) or TypeError
     (types), from Schema.check (Chapter 6); SQLite would convert '5' for an INTEGER column by its affinity.
   * A name that is not found raises BindError. CREATE and DROP run only when no transaction is open
-    (TransactionError otherwise), and a checkpoint follows each.
+    (TransactionError otherwise), and a checkpoint follows each. The indexes of a table t's PRIMARY KEY and
+    UNIQUE constraints are named pk_t and uq_t_1, uq_t_2, ...; DROP INDEX refuses them (BindError), and no
+    table or other index may take these names, in any letter case: CREATE TABLE t would then raise BindError
+    after adding t, and t would stay without the indexes not yet made, whose constraints it would not enforce.
   * LIMIT and OFFSET take what SQLite takes: an INTEGER, or a REAL or TEXT number with an integer value ('2.0');
     anything else, NULL too, raises BindError. A negative LIMIT means no limit, a negative OFFSET counts as 0.
   * UPDATE and DELETE find every row to change before changing any (the Halloween problem, Chapter 8). UPDATE
@@ -38,18 +41,23 @@ Inputs of transactions, locks and recovery (Chapter 9):
     "cannot rollback - no transaction is active") and change nothing; so do Connection.begin, commit and
     rollback.
   * A statement that fails inside a transaction is undone alone, and the transaction goes on, as in SQLite; in
-    autocommit, its transaction is rolled back. A statement stopped by a BaseException (KeyboardInterrupt) is
-    treated the same way.
+    autocommit, its transaction is rolled back. A statement stopped by a KeyboardInterrupt between two complete
+    logged heap operations is treated the same way (test_txn.py), but one stopped inside a storage operation
+    can leave the database inconsistent, so do not interrupt a write; one stopped while it waits for a lock
+    can leave the wait in the wait-for graph, where it makes false deadlocks possible, until its transaction
+    ends.
   * Each statement first locks its tables, S for a table it only reads and X for one it writes, in the order
-    of FROM; a transaction keeps its locks to its end. A wait for a lock longer than lock_timeout seconds (0 to
-    threading.TIMEOUT_MAX, else ValueError) fails the statement with TransactionError, as a failed statement;
-    the victim of a deadlock gets DeadlockError, and its whole transaction has been rolled back.
+    of FROM; a transaction keeps its locks to its end. A wait for a lock that is still blocked after lock_timeout
+    seconds (0 to threading.TIMEOUT_MAX, else ValueError, or OverflowError for an int too large for a float)
+    fails the statement with TransactionError, as a failed statement; the victim of a deadlock gets
+    DeadlockError, and its whole transaction has been rolled back.
   * locking=False takes no locks: statements still run one at a time, but the anomalies of Chapter 9 can occur,
     and recovery's premise (e) does not hold (txn/recovery.py).
   * crash() simulates a crash (Appendix C): the pages in memory and the log's buffer are lost; open the file
-    again to recover. After crash() or close(), every operation raises Error("the database is closed"),
-    except close() and crash(), which do nothing; a statement that was waiting for a lock ends with its error
-    and undoes nothing.
+    again to recover. After crash() or close(), every operation on the data (a statement, once parsed, load,
+    a checkpoint, begin, commit and rollback) raises Error("the database is closed"); close() and crash() do
+    nothing, and connect, parse, stats and reset_stats still work. A statement that was waiting for a lock
+    ends with its error and undoes nothing.
 """
 
 import math
@@ -227,7 +235,8 @@ class Database:
 
     # ------------------------------------------------------------- parsing
     def parse(self, sql: str) -> list:
-        """Parse SQL text; the same text is parsed only once (ANTLR's Python runtime is not fast)."""
+        """Parse SQL text, or take its statements from the cache (ANTLR's Python runtime is not fast); the cache is
+        emptied once it holds more than 1,000 texts."""
         stmts = self._parsed.get(sql)
         if stmts is None:
             stmts = parse(sql)
@@ -262,7 +271,7 @@ class Database:
         self.locks.release_all(txn.id)
 
     def undo_records(self, txn: Txn, start: int = 0) -> None:
-        """Undo txn.records[start:] from the last: a CLR for each record, and the indexes changed back too.
+        """Undo txn.records[start:] from the last: a CLR for each insert or delete, and the indexes changed back too.
         start > 0 undoes only the statement that failed inside a transaction (Chapter 8's writes; a lock timeout
         is Chapter 9's case); the locks stay, and the transaction goes on. After a crash, nothing is undone:
         the changes in memory are lost, and recovery undoes those on disk."""
@@ -574,7 +583,18 @@ class Connection:
                     if stmt.if_exists:
                         return Result([], [], 0)
                     raise BindError(f"no {'table' if stmt.kind == 'TABLE' else 'index'} {stmt.name}")
-                (cat.drop_table if stmt.kind == "TABLE" else cat.drop_index)(stmt.name)
+                if stmt.kind == "TABLE":
+                    cat.drop_table(stmt.name)
+                else:                                # the index of a PRIMARY KEY or UNIQUE stays, as in SQLite
+                    ix = cat.index(stmt.name)
+                    t = cat.table(ix.table)
+                    owned = {f"uq_{t.name}_{j}".lower() for j in range(1, len(db.parse(t.sql)[0].uniques) + 1)}
+                    if t.primary_key:
+                        owned.add(f"pk_{t.name}".lower())
+                    if ix.name.lower() in owned:
+                        raise BindError(f"the index {ix.name} enforces a PRIMARY KEY or UNIQUE constraint of "
+                                        f"{t.name} and cannot be dropped")
+                    cat.drop_index(stmt.name)
             db.checkpoint()                          # DDL is not logged: a checkpoint at once
         return Result([], [], 0)
 

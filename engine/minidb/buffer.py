@@ -14,8 +14,8 @@ unpins through fetch and unpin, so that threads (Chapter 9) see a consistent pag
 protect a page's content, which the caller changes while it holds the pin.
 
 Inputs: capacity >= 2 (else ValueError); page numbers of the pager's file; unpin only of a pinned page
-(else AssertionError, or KeyError when the page is not in the pool). A request when every frame is pinned
-raises RuntimeError.
+(else AssertionError, or KeyError when the page is not in the pool). When all frames are pinned, only a request
+that needs a new frame raises RuntimeError.
 """
 
 import functools
@@ -74,10 +74,8 @@ class LRUList:
     def victim(self) -> Frame | None:
         """From the tail toward the head, the first frame that is not pinned; None if every frame is
         pinned (or the list is empty)."""
-        f = self.tail
-        while f is not None and f.pins > 0:
-            f = f.prev
-        return f
+        # Exercise U06-B: victim, LRU's choice of a page to evict (see this chapter's exercise set)
+        raise NotImplementedError("exercise U06-B: victim, LRU's choice of a page to evict")
 
 
 def latched(method):

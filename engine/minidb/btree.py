@@ -5,7 +5,7 @@ capacity L and fanout limit F are counted here in bytes; with entries of equal l
 
   * A leaf (LEAF): each slot is an entry (key, RID), in the order of (key, RID); the header's next is the leaf
     to the right. Keys may repeat: the entries of one key differ in their RIDs, so all entries are distinct.
-  * An inner node (INNER): the header's next is the leftmost child c0; slot i is (separator s_i, child c_i).
+  * An inner node (INNER): the header's next is the leftmost child c0; slot i-1 is (separator s_i, child c_i) for i >= 1.
     c0 holds the entries below s_1, and c_i those at least s_i and below s_{i+1}.
 
 A search goes down from the root and reads one page a level (visits counts the nodes read); a range query
@@ -213,7 +213,7 @@ class BPlusTree:
             for rec in recs:
                 key, rid = self._leaf_entry(rec)
                 if _after_hi(key, hi, hi_inclusive):
-                    return               # the chain is sorted: all later keys are larger
+                    return               # later keys are at least as large and also past hi
                 if not _before_lo(key, lo, lo_inclusive):
                     yield key, rid
 
@@ -339,7 +339,7 @@ class BPlusTree:
             raise ValueError("fill must be between 0.5 and 1")
         tree = cls(pool, NONE, key_schema)
         limit = int(pool.pager.page_size * fill)
-        level, f, leaf, prev = [], None, None, None  # level: [(first entry, page_no)]
+        level, f, leaf, prev = [], None, None, None  # level: [(boundary, page_no)]
         for key, rid in entries:
             entry = (tuple(key), tuple(rid))
             try:

@@ -7,7 +7,8 @@ prints an AST back as SQL (sql, to_sql) and as relational algebra (to_ra).
 
 Printing back: sql(e) is SQL text for any expression node, and to_sql(s) for a Select. Parsing the printed
 text gives an AST equal to the original one when its constants are integers within 64 bits, finite reals and
-strings, and its operators the binary ones folded by the parser (Chapter 8 proves it). Other ASTs print too,
+strings, its operators the binary ones folded by the parser and the expression within the parser's depth
+and recursion limits (Chapter 8 proves the result for these expressions). Other ASTs print too,
 but may come back different: the real 1e999 prints as inf, which is read as a column name; x IS NULL comes
 back as a Unary node, though it may have been built as a BinOp.
 """
@@ -23,7 +24,7 @@ from .sqlite_parser.SQLiteLexer import SQLiteLexer
 class Col:                        # a column not yet resolved: name or table.name
     table: str | None
     name: str
-    quoted: bool = field(default=False, compare=False)   # written in double quotes; not part of == or hash
+    quoted: bool = field(default=False, compare=False)   # quoted unqualified name, ignored by == and hash
 
 
 @dataclass(frozen=True)
@@ -320,7 +321,8 @@ def sql(e, parent: int = 0) -> str:
         return f"CASE {w}{' ELSE ' + sql(e.default) if e.default is not None else ''} END"
     if isinstance(e, Unary):
         if e.op in ("IS NULL", "IS NOT NULL"):
-            return f"{sql(e.operand, 4)} {e.op}"
+            s = f"{sql(e.operand, 4)} {e.op}"
+            return f"({s})" if 4 < parent else s
         p = 3 if e.op == "NOT" else 9
         inner = sql(e.operand, p)
         s = f"NOT {inner}" if e.op == "NOT" else f"{e.op}{' ' if inner[:1] in '-+' else ''}{inner}"
@@ -361,7 +363,12 @@ def to_sql(sel: Select) -> str:
     if sel.order_by:
         out += " ORDER BY " + ", ".join(sql(o.expr) + (" DESC" if o.desc else "") for o in sel.order_by)
     if sel.limit is not None:
-        out += " LIMIT " + sql(sel.limit) + (f" OFFSET {sql(sel.offset)}" if sel.offset is not None else "")
+        first = [n.index for n in nodes_of(sel.limit) if isinstance(n, Param)]
+        other = [n.index for n in nodes_of(sel.offset) if isinstance(n, Param)] if sel.offset is not None else []
+        if first and other and min(other) < min(first):     # LIMIT m, n: the ? of the offset come first
+            out += f" LIMIT {sql(sel.offset)}, {sql(sel.limit)}"
+        else:
+            out += " LIMIT " + sql(sel.limit) + (f" OFFSET {sql(sel.offset)}" if sel.offset is not None else "")
     return out
 
 

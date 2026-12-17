@@ -13,11 +13,13 @@ results can be compared with SQLite's, value and type (differential testing, Cha
   * TEXT in arithmetic counts as the longest prefix that reads as a number: '12abc' + 1 is 13, 'abc' + 1 is
     1, '1.5x' + 1 is 2.5; an integer prefix outside 64 bits reads as a REAL. A TEXT taken as an integer (CAST
     to INTEGER, the operands of %, the positions of SUBSTR) counts as its longest integer prefix: '1e3' is 1.
+    An integer prefix longer than 4,300 digits, Python's limit for int, is outside the inputs (ValueError).
   * A REAL becomes TEXT (CAST, ||, LENGTH, LIKE) with 15 significant digits, ties away from zero, and at
     least one digit after the point: '1.0e+20', and '0.3' for 0.1 + 0.2.
   * ABS of the smallest INTEGER, and a SUM of INTEGERs whose total lies outside 64 bits, raise DataError
     ("integer overflow").
-  * COALESCE, IFNULL, CASE and IN evaluate their operands in order and stop when the result is known.
+  * COALESCE, IFNULL, CASE and IN evaluate their operands in order and stop when the result is known; IN
+    evaluates its left operand first, then the items of its list up to the first equal to it.
 
 Where the engine differs from SQLite 3.45.1:
   * Comparisons follow rules (1)-(3) of Chapter 2's "How SQLite compares values", but not rule (4): the
@@ -25,22 +27,28 @@ Where the engine differs from SQLite 3.45.1:
     of another type; so for a TEXT column k holding '1', k = 1 is true in SQLite and false in the engine,
     where every number is less than every TEXT. Two constants compare alike in both.
   * SUM raises "integer overflow" only when the total of its INTEGERs lies outside 64 bits; SQLite raises
-    also when a partial sum does, in the order it reads the rows. So the engine's SUM does not depend on
-    the order of the rows, which merging partial states needs (Aggregate.merge).
+    also when a partial sum does, in the order it reads the rows. So the engine's SUM of INTEGERs does not
+    depend on the order of the rows, which merging partial states needs (Aggregate.merge).
   * SUM and AVG keep the INTEGERs' sum exactly and add the REALs in the order the rows arrive; with a REAL
     among the values, the result is the REAL nearest to the sum of the two parts, and an INTEGER sum outside
     64 bits raises nothing. SQLite 3.45.1 corrects the rounding errors as it adds (Kahan-Babuska-Neumaier
-    summation), so the last digits may differ: ten times 0.1 sums to 0.9999999999999999 in the engine and to
-    1.0 in SQLite 3.45.1.
+    summation), so the results may differ in the last digits, as ten times 0.1 sums to 0.9999999999999999 in
+    the engine and to 1.0 in SQLite 3.45.1, or after cancellation in all of them, as 1e16, 1.0 and -1e16 sum
+    to 0.0 in the engine and to 1.0 in SQLite. A sum of REALs depends on the order of the rows too, and on how
+    Aggregate.merge splits them: 1e16 and -1e16 summed apart from 1.0 give 1.0.
   * REAL literals, and TEXT read as a REAL, are correctly rounded (Python's float). SQLite's reading is not
     always: 8.3e+26 becomes 8.300000000000001e+26. Its 15 digits of a REAL's text are computed approximately
     too, and for a few values in 100,000 the 15th digit differs.
+  * SQLite evaluates every item of an IN list of three or more constants, and never the left operand of
+    IN (): 1 IN (1, ABS(-9223372036854775808), 2) raises "integer overflow" there and gives 1 in the engine,
+    and ABS(-9223372036854775808) IN () gives 0 there and raises in the engine.
   * SQLite skips the other operand of AND when one side is the integer literal 0, so an operand that would
     raise DataError does not raise there; the engine evaluates both sides.
   * The engine's functions treat the character U+0000 as any other; SQLite's LENGTH, LIKE and SUBSTR stop
     at it.
-SQLite's versions differ too: ROUND follows 3.45.1, which rounds the binary value; older versions such as
-3.37.2 (Ubuntu 22.04) round a decimal approximation, so ROUND(1.005, 2) is 1.01 there and 1.0 in 3.45.1 and in
+SQLite's versions differ too: ROUND follows the rule of 3.45.1, which rounds the binary value (3.45.1 computes
+it approximately, and for a few values in 100,000 its last bit differs); older versions such as 3.37.2 round a
+decimal approximation (Ubuntu 22.04 has 3.37.2), so ROUND(1.005, 2) is 1.01 there and 1.0 in 3.45.1 and in
 the engine. 3.37.2 also sums REAL values without correction, as the engine does, but sums the INTEGERs as
 REALs too when a REAL is among them or for AVG, raises "integer overflow" when the INTEGERs before a REAL
 overflow, and writes the 15th digit of a REAL less accurately.
@@ -107,13 +115,14 @@ _DIGITS = Context(prec=1200)                          # enough for the exact dec
 
 def real_text(r: float) -> str:
     """A REAL as text, as SQLite writes it ("%!.15g"): 15 significant digits, ties away from zero; the exponent
-    form below 1e-4 and from 1e15; at least one digit after the point."""
+    form below 1e-4 and from 1e15; at least one digit after the point. It assumes the decimal module's default
+    context (28 digits), which the engine never changes."""
     if math.isinf(r):
         return "Inf" if r > 0 else "-Inf"
     if r == 0:
         return "0.0"
     sign = "-" if r < 0 else ""
-    d = abs(Decimal(r))                               # the exact value of the float
+    d = abs(Decimal(r))                               # its value, rounded by abs to the context's 28 digits
     exp = d.adjusted()                                # d = m.mmm... times 10**exp
     m = int(d.scaleb(14 - exp, _DIGITS).quantize(Decimal(1), ROUND_HALF_UP, _DIGITS))
     if m == 10**15:                                   # 9.999...95 rounded up to 10.0
@@ -271,7 +280,8 @@ def _abs(x):
 
 
 def _round(x, digits=0):
-    """ROUND, as SQLite 3.45.1 does it (older versions such as 3.37.2 differ; see the top of this file): digits
+    """ROUND by the rule of SQLite 3.45.1 (its last bit may differ, and older versions differ more; see the top
+    of this file): digits
     is kept in 0..30. With 0 digits, x + 0.5 (x - 0.5 below 0) is truncated toward zero; otherwise the binary
     value of x, not the decimal that repr prints, is rounded to digits places, ties away from zero."""
     if x is None or digits is None:
@@ -286,8 +296,9 @@ def _round(x, digits=0):
 
 
 def _substr(s, start, *length):
-    """SUBSTR(s, start[, length]): characters numbered from 1; a start of 0 or below counts from the end,
-    -1 being the last character; a negative length takes the characters before start. start and length are
+    """SUBSTR(s, start[, length]): characters numbered from 1, and 0 is the place before the first, so
+    SUBSTR('abc', 0, 2) is 'a'; a negative start counts from the end, -1 being the last character; a negative
+    length takes the characters before start. start and length are
     SQLite's C ints (_int32)."""
     if s is None or start is None or (length and length[0] is None):
         return None

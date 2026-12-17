@@ -40,7 +40,8 @@ _FIELDS = [(0, struct.Struct(">B")), (1, struct.Struct(">H")), (3, struct.Struct
 
 
 class PageFullError(ValueError):
-    """The record does not fit in the page, even after compaction; the page is unchanged."""
+    """The record does not fit in the page, even after compaction; insert and insert_at leave the page
+    unchanged, put may not (see the top of this file)."""
 
 
 class SlottedPage:
@@ -146,16 +147,8 @@ class SlottedPage:
     def compact(self) -> None:
         """Compaction: move the records, by decreasing position, to the end of the page with no gaps, and
         update their slots and the start of the records; slot numbers stay, and empty slots stay (0, 0)."""
-        live = sorted(((self.slot(i)[0], i) for i in range(self.n_slots) if self.slot(i)[1]),
-                      reverse=True)                  # start with the record nearest the end
-        end = len(self.data)
-        for pos, i in live:
-            length = self.slot(i)[1]
-            rec = bytes(self.data[pos:pos + length])
-            end -= length
-            self.data[end:end + length] = rec        # no unmoved record is overwritten
-            self._set_slot(i, end, length)
-        self._set(2, end)
+        # Exercise U06-A: compact, the compaction of a slotted page (see this chapter's exercise set)
+        raise NotImplementedError("exercise U06-A: compact, the compaction of a slotted page")
 
     def put(self, i: int, rec: bytes | None) -> None:
         """Put back (Chapter 9's recovery): set slot i to rec (None empties it), adding empty slots if needed.
@@ -164,6 +157,8 @@ class SlottedPage:
         When it does not fit after compaction, the empty slots at the end of the slot array after slot i are
         dropped first: an insert later in the same transaction may have lengthened the slot array, and once
         that insert is undone its empty slot takes space (Chapter 9 shows that an undo always fits)."""
+        if rec is not None and len(rec) == 0:
+            raise ValueError("a record has at least 1 byte")
         n = self.n_slots
         if i < n:
             self._set_slot(i, 0, 0)                  # the old record becomes a hole first

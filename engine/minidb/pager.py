@@ -1,12 +1,13 @@
 """Pager: a database file is an array of pages; it reads and writes whole pages by number and counts them.
 
 The I/O cost model of Chapter 6. The file is opened unbuffered, so each write is one system call that hands
-the page to the operating system's page cache; only after sync (os.fsync) is the page on the device
-(Appendix C, files and fsync).
+the page to the operating system's page cache; sync (os.fsync), when enabled, guarantees the write has
+reached the device (Appendix C, files and fsync).
 
 Inputs: page_size >= 1 (the slotted pages of minidb.page need 18 to 65,535); page numbers from 0 to
 n_pages - 1 for read, and below 2**32 - 1, the page number that page headers use for "none" (NONE).
-read outside the file raises IndexError; allocate past the last page number raises OverflowError.
+read outside the file raises IndexError; allocate past the last page number raises OverflowError. The file
+is a regular file, whose read returns every byte asked for that it has: peek takes a short read for its end.
 """
 
 import os
@@ -41,7 +42,7 @@ class Pager:
         return self.file.read(self.page_size).ljust(self.page_size, b"\0")   # a page never written is zeros
 
     def write(self, page_no: int, data: bytes) -> None:
-        """Write a whole page to page page_no (one I/O); not on the device until sync."""
+        """Write a whole page to page page_no (one I/O); to guarantee storage, sync with fsync enabled."""
         assert len(data) == self.page_size
         self.writes += 1
         self.file.seek(page_no * self.page_size)

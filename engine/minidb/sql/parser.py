@@ -15,7 +15,8 @@ Inputs: any str, holding one or more statements separated by ;. The engine's sub
     [NOT] BETWEEN, [NOT] IN (list), [NOT] LIKE (without ESCAPE), ISNULL, NOTNULL, NOT NULL, NOT, AND, OR;
     CASE WHEN ... (not CASE x WHEN ...); CAST(x AS type); the functions of expr.FUNCTIONS and the aggregates
     COUNT(*), COUNT, SUM, AVG, MIN, MAX, each with DISTINCT if wanted. Not supported: the bitwise
-    operators, ->, ->>, GLOB, REGEXP, MATCH, row values, EXISTS, RAISE, FILTER.
+    operators, ->, ->>, GLOB, REGEXP, MATCH, row values, EXISTS, RAISE, FILTER, and IS [NOT] TRUE and
+    IS [NOT] FALSE, which SQLite reads as truth tests (2 IS TRUE is 1 there, while 2 IS 1 is 0).
   * INSERT INTO t [(columns)] VALUES (...), ... or SELECT ...; UPDATE t [INDEXED BY i | NOT INDEXED]
     SET column = expression, ... [WHERE ...]; DELETE FROM t [INDEXED BY i | NOT INDEXED] [WHERE ...].
   * CREATE TABLE [IF NOT EXISTS] t (column type [PRIMARY KEY] [NOT NULL] [UNIQUE], ..., [PRIMARY KEY (...)],
@@ -23,15 +24,16 @@ Inputs: any str, holding one or more statements separated by ;. The engine's sub
     CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (columns); DROP TABLE | INDEX [IF EXISTS] name.
   * BEGIN, COMMIT (END), ROLLBACK; EXPLAIN before a statement.
 Literals follow SQLite: an integer literal outside 64 bits is a REAL, except that -9223372036854775808 is the
-smallest INTEGER; a hexadecimal literal has at most 16 digits after its leading zeros, read as a 64-bit two's
-complement integer (0xFFFFFFFFFFFFFFFF is -1). The engine folds every unary minus in front of a number into the constant, and
-SQLite only the innermost, which matters only for three or more minus signs in front of
+smallest INTEGER (integer literals of more than 300 digits are outside the inputs: they may raise
+OverflowError); a hexadecimal literal has at most 16 digits after its leading zeros, read as a 64-bit two's
+complement integer (0xFFFFFFFFFFFFFFFF is -1). The engine folds every unary minus in front of a number into
+the constant, and SQLite only the innermost, which matters only for three or more minus signs in front of
 9223372036854775808: - - -9223372036854775808 is an INTEGER in the engine and a REAL in SQLite.
 Outputs and errors: parse returns one AST per statement. Text that does not follow the grammar raises
 SQLSyntaxError, which reports the first error only; grammatical SQL outside the subset raises NotSupported,
-naming the construct; a hexadecimal literal of more than 16 digits after its leading zeros, and
--0x8000000000000000, raise
-DataError, as in SQLite. An expression deeper than 1,000 (ast.depth; SQLite's limit too) raises NotSupported.
+naming the construct, except a function that expr.py does not have: it parses, and expr.py refuses it; a
+hexadecimal literal of more than 16 digits after its leading zeros, and -0x8000000000000000, raise DataError,
+as in SQLite. An expression deeper than 1,000 (ast.depth; SQLite's limit too) raises NotSupported.
 Parsing recurses through the grammar's rules, about 43 Python frames for each level of parentheses or of
 nested function calls, so importing this module raises Python's recursion limit to RECURSION_LIMIT if it is
 lower: enough for 200 levels, more than SQLite's own parser accepts (fewer than 100). Deeper nesting raises
@@ -389,6 +391,9 @@ class AstBuilder(SQLiteParserVisitor):
             if words and words[0] == "IS":           # IS [NOT] x
                 if "DISTINCT" in words:
                     raise NotSupported("IS DISTINCT FROM is not supported")
+                word = ch[i].getText().upper().strip("()")
+                if word in ("TRUE", "FALSE"):        # a truth test in SQLite: 2 IS TRUE is 1, 2 IS 1 is 0
+                    raise NotSupported(f"IS {neg}{word} is not supported (SQLite reads it as a truth test)")
                 right = self.visit(ch[i])
                 if right == Lit(None):               # x IS NULL, x IS NOT NULL
                     node = Unary("IS NOT NULL" if neg else "IS NULL", node)
