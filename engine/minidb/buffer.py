@@ -74,10 +74,8 @@ class LRUList:
     def victim(self) -> Frame | None:
         """From the tail toward the head, the first frame that is not pinned; None if every frame is
         pinned (or the list is empty)."""
-        f = self.tail
-        while f is not None and f.pins > 0:
-            f = f.prev
-        return f
+        # Exercise U06-B: victim, LRU's choice of a page to evict (see this chapter's exercise set)
+        raise NotImplementedError("exercise U06-B: victim, LRU's choice of a page to evict")
 
 
 def latched(method):

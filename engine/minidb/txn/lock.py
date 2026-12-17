@@ -109,8 +109,8 @@ class LockManager:
     def blockers(self, txn, resource, mode: str) -> set:
         """The transactions that block this request: the others that hold resource in a mode incompatible
         with mode."""
-        # Exercise U09-A: blockers, lock compatibility (see this chapter's exercise set)
-        raise NotImplementedError("exercise U09-A: blockers, lock compatibility")
+        held = self.held.get(resource, {})
+        return {t for t, m in held.items() if t != txn and not compatible(m, mode)}
 
     def release_all(self, txn) -> None:
         """The transaction has ended (committed or rolled back): release all its locks and wake the waiters."""
@@ -132,8 +132,21 @@ class LockManager:
         """Depth-first search along the edges of the wait-for graph from start (Appendix B's search for a
         cycle); a path back to start is a deadlock. Returns the transactions on the cycle, from start, or None
         if no cycle passes through start."""
-        # Exercise U09-B: find_cycle, deadlock detection (see this chapter's exercise set)
-        raise NotImplementedError("exercise U09-B: find_cycle, deadlock detection")
+        graph, path, seen = self.wait_for_graph(), [start], {start}
+
+        def dfs(t):
+            for u in sorted(graph.get(t, ())):
+                if u == start:
+                    return list(path)
+                if u not in seen:
+                    seen.add(u)
+                    path.append(u)
+                    found = dfs(u)
+                    if found:
+                        return found
+                    path.pop()
+            return None
+        return dfs(start)
 
 
 class NoLocks:

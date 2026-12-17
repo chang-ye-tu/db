@@ -31,7 +31,7 @@ Appendix C the lines that count are then a prefix of the records written to the 
 every record that a returned flush wrote: a crash leaves a record cut short without its newline, and a lost
 page as zeros.
 This module and the pager change files only through their names open and os, which Chapter 9's crash test
-(tests/test_crash.py) replaces with a recorder.
+replaces with a recorder.
 
 Inputs:
   * the fields of a record: None, int, float (inf and nan are written as Infinity and NaN, which json reads

@@ -42,7 +42,7 @@ Inputs of transactions, locks and recovery (Chapter 9):
     rollback.
   * A statement that fails inside a transaction is undone alone, and the transaction goes on, as in SQLite; in
     autocommit, its transaction is rolled back. A statement stopped by a KeyboardInterrupt between two complete
-    logged heap operations is treated the same way (test_txn.py), but one stopped inside a storage operation
+    logged heap operations is treated the same way, but one stopped inside a storage operation
     can leave the database inconsistent, so do not interrupt a write; one stopped while it waits for a lock
     can leave the wait in the wait-for graph, where it makes false deadlocks possible, until its transaction
     ends.
